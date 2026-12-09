@@ -205,6 +205,7 @@ async def _run_attempt(
         BACKEND_IN_FLIGHT.labels(backend=use_backend.base_url).set(backend.in_flight)
         t0 = time.monotonic()
         try:
+            await service.ensure_backend_ready(use_backend)
             invocation = adapter.build_invocation(plan, use_backend)
             result = await adapter.invoke(plan, invocation)
             result = adapter.restore_model(plan, invocation, result)
@@ -329,6 +330,7 @@ async def _connect_stream(
         BACKEND_IN_FLIGHT.labels(backend=use_backend.base_url).set(backend.in_flight)
         t0 = time.monotonic()
         try:
+            await service.ensure_backend_ready(use_backend)
             invocation = adapter.build_invocation(plan, use_backend)
             stream = adapter.invoke_stream(plan, invocation).__aiter__()
             try:
@@ -395,9 +397,15 @@ class StreamSession:
     **No replay.** A classified failure mid-stream ends the request with
     ``adapter.mid_stream_error_frame`` and never selects another backend.
 
-    **Accounting is not owed to the consumer.** Success is recorded when
-    the *upstream* stream ends, before its final chunk is handed on — see
-    :meth:`_pump`. A consumer that stops reading at its own terminator
+    **Chunks are never held back.** Each upstream chunk is handed on the
+    moment it arrives — see :meth:`_pump`. The engine used to read one
+    chunk ahead, which delayed every token by one inter-token interval
+    (100 ms at 10 tok/s) for nothing the client could see.
+
+    **Accounting is not owed to the consumer.** Success is recorded just
+    before the surface's terminator chunk is handed on
+    (``adapter.is_stream_terminator``), or when the upstream ends if it
+    never sent one. A consumer that stops reading at its own terminator
     (the Responses bridge ``break``s at ``data: [DONE]``) therefore cannot
     strand the accounting, which is exactly what D16 was.
 
@@ -457,55 +465,62 @@ class StreamSession:
         return self._pump()
 
     async def _pump(self) -> AsyncIterator[str]:
-        """One chunk behind the upstream, on purpose.
+        """Hand each chunk on as it arrives; settle at the terminator.
 
-        Each turn folds the pending chunk's usage in, pulls the *next* one,
-        settles the attempt's accounting if that pull ended the stream (or
-        failed it), and only then hands the pending chunk on. Reading one
-        ahead is what lets success be recorded before the last chunk leaves:
-        the consumer may stop reading the moment it sees its terminator, and
-        with the accounting behind that chunk it would never run (D16).
+        Each turn folds the chunk's usage in, settles the attempt's success
+        if the chunk is the surface's terminator, hands the chunk on, and
+        only then pulls the next one. Settling *before* the terminator
+        leaves is what D16 needs: the consumer may stop reading the moment
+        it sees that frame, and accounting behind it would never run.
+
+        An upstream that ends without a terminator is settled when it ends,
+        after its last chunk — no consumer can stop early without a
+        terminator to stop at, so that path is always reached. A classified
+        failure *after* the terminator changes nothing the client sees and
+        must not book a failure on top of the success already recorded.
         """
         adapter, plan = self._adapter, self._plan
+        settled = False
         try:
-            pending = self._first
-            if pending is None:
-                self._record_success()
-            while pending is not None:
+            chunk = self._first
+            while chunk is not None:
                 # UI-2: time-to-first-token is stamped by the recorder at the
                 # first content-bearing frame, one call site for every
                 # streaming surface. A no-op once the stamp is taken.
-                self._recorder.observe_stream_chunk(
-                    pending, started_at=self._started_at
-                )
-                p, c = adapter.extract_stream_usage(pending)
+                self._recorder.observe_stream_chunk(chunk, started_at=self._started_at)
+                p, c = adapter.extract_stream_usage(chunk)
                 self._prompt_tokens = max(self._prompt_tokens, p)
                 self._completion_tokens = max(self._completion_tokens, c)
 
-                error: Exception | None = None
+                if not settled and adapter.is_stream_terminator(chunk):
+                    self._record_success()
+                    settled = True
+
+                yield adapter.restore_stream_line(plan, self._invocation, chunk)
+
                 try:
-                    nxt: str | None = await anext(self._stream)
+                    chunk = await anext(self._stream)
                 except StopAsyncIteration:
-                    nxt = None
+                    chunk = None
                 except Exception as exc:
                     if not adapter.classify_error(exc):
                         raise
-                    nxt, error = None, exc
-
-                if error is not None:
-                    self._record_failure(error)
-                elif nxt is None:
-                    self._record_success()
-
-                yield adapter.restore_stream_line(plan, self._invocation, pending)
-
-                if error is not None:
+                    if settled:
+                        logger.debug(
+                            "%s stream %s failed after its terminator: %s",
+                            adapter.log_label,
+                            self._backend.base_url,
+                            exc,
+                        )
+                        return
+                    self._record_failure(exc)
                     # Bytes are already on the wire; the only honest ending
                     # is this surface's error frame plus its terminator.
-                    for frame in adapter.mid_stream_error_frame(error):
+                    for frame in adapter.mid_stream_error_frame(exc):
                         yield frame
                     return
-                pending = nxt
+            if not settled:
+                self._record_success()
         finally:
             self.release()
 

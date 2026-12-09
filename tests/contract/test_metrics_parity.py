@@ -70,7 +70,8 @@ _TOKEN_PREFIXES = ("netllm_prompt_tokens_total", "netllm_completion_tokens_total
 # [D16] RESOLVED in Phase 7. The Responses bridge still breaks out of the
 # chat stream at data:[DONE] — that is the bridge's business — but the
 # accounting no longer sits behind that chunk: engine.StreamSession settles
-# the attempt one chunk ahead, so abandoning the generator cannot strand it.
+# the attempt just before it hands the terminator on, so abandoning the
+# generator cannot strand it.
 # RESP-S therefore joins the success-parity comparison; the set is empty and
 # kept only so a future exclusion has to be spelled out rather than smuggled
 # into the loop.

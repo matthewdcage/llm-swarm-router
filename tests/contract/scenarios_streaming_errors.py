@@ -38,8 +38,8 @@ vector pins. Used here:
   bridge breaks out of the chat stream at ``data: [DONE]``, so the stream
   wrapper's post-loop ``mark_success`` / ok-REQUESTS_TOTAL /
   ``_request_count`` never ran. Plan Phase 7 fixed it structurally —
-  ``engine.StreamSession`` reads one chunk ahead and settles the attempt
-  before that chunk leaves — so the five ``*-responses-s`` vectors now
+  ``engine.StreamSession`` settles the attempt just before the
+  terminator chunk leaves — so the five ``*-responses-s`` vectors now
   record the same success set C-S does. The two that still record none do
   so because nothing succeeded (a failed attempt, an aborted client).
 

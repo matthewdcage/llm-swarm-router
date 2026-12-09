@@ -300,6 +300,6 @@ class MessagesSurfaceMixin:
     # mechanism behind D16: its success accounting sat *after* the
     # `async for`, so any consumer that abandoned the generator early (the
     # Responses bridge breaks at `data: [DONE]`) skipped it entirely.
-    # `engine.StreamSession` reads one chunk ahead instead, which settles
-    # the accounting before the terminator is handed on and cannot be
+    # `engine.StreamSession` settles the accounting just before it hands on
+    # the terminator frame (`adapter.is_stream_terminator`), which cannot be
     # skipped by a consumer at all.
