@@ -65,6 +65,8 @@ New module `netllm_core/model_state.py`:
 class ModelState:
     backend_id: str            # pool row id ("ollama", "peer:ab12cd34", ...)
     model: str                 # served id on that engine
+    engine: str = ""           # serving source: "omlx" | "ollama" | "lmstudio" | "vllm" | "strata" | ...
+    engine_version: str = ""   # when the engine reports one
     installed: bool = True     # on disk / in catalog
     loaded: bool | None = None # resident in memory; None = engine can't say
     context_len: int | None = None    # loaded context window (tokens)
@@ -95,7 +97,7 @@ a passive speed EWMA.
 | Ollama | `GET /api/ps` (+ catalog from `/v1/models` already probed) | `loaded` (present in ps), `context_len` (`context_length`), `gpu_free_mb` estimate from `size_vram` vs `size`, `expires_at` |
 | LM Studio | `GET /api/v0/models` | `loaded` (`state == "loaded"`), `context_len` (`loaded_context_length` else `max_context_length`), quant/arch for item 4 |
 | vLLM | `GET /metrics` (Prometheus text) + `/v1/models` `max_model_len` | `queue_running` (`vllm:num_requests_running`), `queue_waiting` (`vllm:num_requests_waiting`), `gpu_busy` (`vllm:gpu_cache_usage_perc` / `vllm:kv_cache_usage_perc`), `context_len`, `loaded=True` |
-| oMLX | admin payload already parsed by `local.probe_omlx_admin` | `loaded` (`loaded_models`) |
+| oMLX | `/admin/api/stats` + `/admin/api/activity` (already parsed by `local.probe_omlx_telemetry` for the dashboard) and `local.probe_omlx_admin` | `loaded` (`loaded_models`), `queue_running`/`queue_waiting` (`active_requests`/`waiting_requests`), engine-side `prefill_tps`/`decode_tps` (`avg_prefill_tps`/`avg_generation_tps`), prefix-cache hit rate (`cache_efficiency`), `model_memory_used` |
 | Strata | `GET /health` (`loaded`) + `/v1/models` state (`parse_strata_models_payload`) | `loaded` |
 | FreeToken / cloud / custom | none | passive only |
 
@@ -171,6 +173,125 @@ candidate for it, regardless of `GET /health`. A peer that sends no
 `netllm status --verbose` (node, model, loaded, ctx, tok/s, queue). A
 dashboard panel is a follow-up (control-parity: read-only data, no config
 field, so no ledger row needed).
+
+---
+
+## Item 1b — machine + model profiles (baseline benchmark)
+
+Passive EWMAs only exist after traffic, and probes give state, not speed
+(except oMLX). Without a baseline, a freshly joined node is scored on
+priors and the scorer has to "discover" that the MacBook is half the speed
+of the Mac mini by sending it real work. So each node **benchmarks itself**,
+stores the result, and advertises it.
+
+### Machine profile
+
+`MachineProfile` (`netllm_core/machine_profile.py`), gathered once at start
+and on `netllm bench`. It is cheap and makes no network calls:
+
+| Field | macOS | Linux | Windows |
+|---|---|---|---|
+| `os`, `arch`, `cpu_model`, `cpu_cores` | `sysctl machdep.cpu.brand_string`, `hw.ncpu` | `/proc/cpuinfo` | `platform` / `wmic` |
+| `ram_gb`, `unified_memory` | `hw.memsize`, true on Apple silicon | `/proc/meminfo` | `GlobalMemoryStatusEx` |
+| `gpus: [{name, vram_gb}]` | Apple chip name (Metal) | `nvidia-smi --query-gpu`, `rocm-smi` if present | `nvidia-smi` |
+| `on_ac_power` | `pmset -g batt` | `/sys/class/power_supply` | `GetSystemPowerStatus` |
+
+A laptop on battery is a different machine for routing purposes, so
+`on_ac_power` is refreshed with the heartbeat, not just at start.
+
+### Model profile — keyed by the serving source
+
+Profiles are keyed by **(engine, model, settings fingerprint)**. The same
+weights served by oMLX and by Ollama on the same Mac are two profiles,
+because the serving source decides speed, context and cache behaviour.
+
+```python
+@dataclass
+class ModelProfile:
+    engine: str               # "omlx" | "ollama" | "lmstudio" | "vllm" | "strata" | ...
+    engine_version: str       # "" when the engine does not say
+    backend_id: str           # local pool row it was measured on
+    model: str                # served id on that engine
+    fingerprint: str          # sha256 of the settings below
+    settings: dict            # engine-specific: context_len, quant, kv-cache bits,
+                              # parallel slots, model digest (Ollama /api/tags),
+                              # oMLX model settings where exposed
+    prefill_tps_short: float  # 256-token prompt
+    prefill_tps_long: float   # 2,048-token prompt (prefill isn't linear)
+    decode_tps: float
+    ttft_ms: float            # at 256 tokens, warm
+    load_s: float | None      # only when measured from unloaded (--allow-load)
+    context_len: int | None
+    measured_epoch_s: float
+    bench_version: int        # method generation; results from different
+                              # methods are never compared
+    netllm_version: str
+```
+
+**Fingerprint invalidation:** when the engine, its version, the model
+digest, or a setting (context size, quant, parallel slots) changes, the
+fingerprint changes. The old profile is marked `stale`: still used as a
+prior, but re-bench is queued.
+
+### How the benchmark runs
+
+- A streaming chat completion straight to the **local engine**, using the
+  agent's own upstream client and never the routing pool (so it cannot land
+  on a peer). Fixed deterministic filler prompt, `temperature = 0`,
+  `max_tokens = 128`. Engine-reported `usage` gives the token counts.
+  `prefill_tps = prompt_tokens / ttft` and
+  `decode_tps = completion_tokens / (total − ttft)`, at two prompt sizes.
+  Median of 3 runs after one discarded warm-up.
+- Tagged `x-netllm-probe: bench`, excluded from telemetry, `routed_requests`
+  and the passive EWMAs.
+- **When it runs:**
+  - `netllm bench [--model M | --all] [--allow-load]`, plus a dashboard
+    button. Explicit and on demand.
+  - Automatic only for models that are **already loaded**, when the engine
+    has been idle (queue 0, router `in_flight` 0) for 30 s, at most once per
+    fingerprint. Never force-loads a model on its own. On a
+    memory-constrained Mac that would evict the resident model, the rule
+    `local._probe_url` already enforces for scans. `--allow-load` is the
+    only path that loads, and the only one that measures `load_s`.
+  - Never on battery unless explicit.
+
+### Storage
+
+`profiles.json` in the platform state dir, next to `default_log_dir()`:
+`~/Library/Application Support/netllm/` (macOS),
+`$XDG_STATE_HOME/netllm/` (Linux), `%LOCALAPPDATA%\netllm\` (Windows).
+It is machine-generated state, so it does **not** go in `config.toml`: config
+stays user-owned and diffable, and Save paths never round-trip benchmark
+numbers. Shape `{"v": 1, "machine": {...}, "models": [...]}`. Unknown keys
+are preserved on rewrite (same forward-compat rule as config).
+
+### Advertising
+
+- Heartbeat gains an additive `machine_profile` block (≈300 bytes).
+- Each `model_state` row gains an optional `bench` sub-object:
+  `{prefill_tps_short, prefill_tps_long, decode_tps, ttft_ms, load_s,
+  fingerprint, measured_epoch_s, stale}`. It stays separate from the live
+  EWMAs so a reader can tell "measured baseline" from "observed lately".
+- `netllm status` / dashboard: one row per (node, engine, model), with the
+  engine shown explicitly, e.g. `mac-mini · omlx 0.x · Qwen3-30B-A3B-4bit ·
+  loaded · 32k ctx · 812 pp/s · 41 tg/s`.
+
+### How the scorer uses it (precedence)
+
+For each speed field, take the first available:
+
+1. passive EWMA with ≥ 5 fresh samples (what this node is doing now)
+2. engine-reported live average (oMLX `avg_*_tps`)
+3. benchmark profile with matching fingerprint
+4. stale benchmark profile
+5. size-scaled estimate from another model benchmarked **on the same
+   machine and engine** (decode ∝ 1 / model bytes; needs item 4's
+   params/quant)
+6. median of the same model across the mesh
+7. priors
+
+Mixed version: an older peer sends neither block, so the scorer falls to
+steps 6–7 for it, the same as without this item.
 
 ---
 
@@ -329,7 +450,10 @@ unloaded models stay routable as "unverified, cold" with the cold penalty.
 verified → normal; failed → excluded with a cooldown (LiteLLM-style,
 `30 s × 2^n`, max 10 min) and re-verified when the cooldown expires or the
 peer's model set changes. Unknown (`None`) → routable (older peers can't
-be verified by the new path; they keep today's behaviour). Budget: at most
+be verified by the new path; they keep today's behaviour). A peer's own
+benchmark (item 1b) proves its engine works; verify-on-join still runs
+because it proves the **path** (gateway → peer agent → engine, token, hop
+headers), which a self-benchmark cannot. Budget: at most
 one probe per (peer, group) per cooldown; probes run off the request path.
 
 ## Item 6 — PAIR-style pairing (plan only)
@@ -382,7 +506,8 @@ Costs: cert rotation, a CA on the gateway, macOS keychain integration.
 
 | Phase | Scope | Ships behind | Done when |
 |---|---|---|---|
-| **1** | Item 1: `model_state.py`, engine parsers + poll loop, passive observe in `AttemptRecorder`, heartbeat `model_state`, peer ingest, RTT EWMA, `netllm status` table | nothing (data only; routing unchanged) | state visible in `/netllm/v1/status` for local + peer rows; tests green |
+| **1a** | Item 1: `model_state.py` (with `engine`), engine parsers (oMLX first: it exposes the most) + poll loop, passive observe in `AttemptRecorder`, heartbeat `model_state`, peer ingest, RTT EWMA, `netllm status` table | nothing (data only; routing unchanged) | state visible in `/netllm/v1/status` for local + peer rows; tests green |
+| **1b** | Item 1b: `MachineProfile`, `ModelProfile` + fingerprint, `netllm bench`, idle auto-bench for loaded models, `profiles.json`, heartbeat `machine_profile` + `bench` rows | auto-bench: loaded + idle + AC only | a fresh node advertises a baseline before it has served anything |
 | **2** | Item 2: `scoring.py`, `routing.scoring`, presets, context fit, peer "0 installed" exclusion, `x-netllm-scoring` | `routing.scoring = "eta"` | ETA picks the faster/idle node in unit + two-agent tests; legacy tests untouched |
 | **3** | Item 3: session key, HRW sticky + prefix discount + hysteresis, hop forwarding | `scoring = "eta"` | conversation turns stick; yields when sticky node is slow/full |
 | 4 | Item 4 identity + v3→v4 config migration | `routing.identity` | |
@@ -403,7 +528,15 @@ Unit (`tests/`):
 - `test_engine_state_parsers.py` — captured fixtures for Ollama `/api/ps`,
   LM Studio `/api/v0/models` (old and new shapes), vLLM `/metrics` (v0 and
   v1 metric names), Strata, oMLX; missing keys → `None`, never raise.
-- `test_scoring.py` — ETA components; unknowns cancel; median imputation;
+- `test_machine_profile.py` — each platform gatherer on canned command
+  output (sysctl, /proc, nvidia-smi absent/present); never raises.
+- `test_model_profile.py` — fingerprint changes on engine/version/digest/
+  context/quant change and not otherwise; stale marking; `profiles.json`
+  round-trip preserves unknown keys; benchmark maths from a stub streaming
+  engine with fixed TTFT/rate; auto-bench refuses unloaded, busy, or
+  on-battery; bench traffic stays out of telemetry and EWMAs.
+- `test_scoring.py` — precedence ladder (passive > engine live > bench >
+  stale > scaled > mesh median > prior); ETA components; unknowns cancel; median imputation;
   context-fit skip and "skip everyone → keep everyone"; cold penalty;
   presets (`local_spillover` spills once local queue cost > 1.5 s;
   `local_first` holds local unless cold); peer row = min over its engines
