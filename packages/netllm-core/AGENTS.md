@@ -47,6 +47,8 @@ Key modules: `config.py`, `routing_policy.py`, `pool.py`, `model_resolution.py`,
 
 - **`machine_profile.py` / `model_profile.py` (state-aware routing item 1b)**: `gather_machine_profile` (injectable `run`/`read`, never raises; `on_ac_power` refreshed per heartbeat). `ModelProfile` is keyed **(engine, model)** with a `settings_fingerprint` (engine, version, model, context/concurrency/api_format/base_url) — mismatch → `stale`, still used as a prior. `ProfileStore` = `<platform.default_state_dir()>/profiles.json` (override `NETLLM_STATE_DIR`; tests isolate it in `tests/conftest.py`), **never `config.toml`**; atomic write, unknown top-level keys preserved, other `bench_version` → stale. `BenchRun.decode_tps` excludes the first token
 
+- **`scoring.py` (state-aware routing item 2)**: pure ETA = rtt + queue (ahead/parallel × own service) + cold + prefill + decode + preset remote bias (+30 s pool substitute). Speed ladder passive(≥5) > engine > bench > stale bench > passive(<5) > median of candidates > priors; unknowns cancel → load-aware. `filter_fit` drops context misfits / explicit `installed=False` but **never everyone**. `RouterPool.select_backend(scoring=, estimate=)`: `scoring` defaults to `pool.scoring` (`routing.scoring`, **default `"legacy"` = byte-for-byte old behaviour**). Under `"eta"`, caps/allowlists/mesh coordinator filter first; `ETA_STRATEGIES` pick `min(eta)` (ties rotate on `_round_robin_idx`); round_robin/failover/batch_shard only lose misfits; pooled local_spillover tier logic is replaced by one scored literal+substitute list. `pool.last_eta_decision` records the parts
+
 ## Extension contract
 
 - **Owns:** `CLOUD_PROVIDERS` (`cloud_providers.py`), `LOCAL_PROVIDERS`

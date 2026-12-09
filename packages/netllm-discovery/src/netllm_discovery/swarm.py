@@ -152,6 +152,8 @@ class PeerRecord:
     # Advertised by heartbeats/status for config-drift detection; empty
     # when the peer predates these fields.
     routing_strategy: str = ""
+    # Item 2: the peer's routing.scoring ("" = older peer, never compared).
+    routing_scoring: str = ""
     version: str = ""
     # Self-declared by the peer's own agent.max_concurrency (0 = peer
     # imposes no ceiling of its own). Copied onto its routable Backend
@@ -490,6 +492,7 @@ class SwarmRegistry:
                     hostname=data.get("hostname", ""),
                     backends=data.get("backends", []),
                     routing_strategy=data.get("routing_strategy", ""),
+                    routing_scoring=str(data.get("routing_scoring") or ""),
                     version=data.get("version", ""),
                     max_concurrency=int(data.get("max_concurrency", 0) or 0),
                     draining=bool(data.get("draining", False)),
@@ -605,6 +608,7 @@ class SwarmRegistry:
                 "hostname": p.hostname,
                 "last_seen": p.last_seen,
                 "routing_strategy": p.routing_strategy,
+                "routing_scoring": p.routing_scoring,
                 "version": p.version,
                 # UI-4a. Present for every peer, whatever the peer's build:
                 # `discovered_via` is this agent's own knowledge, and the

@@ -323,6 +323,9 @@ function renderRoutingPage(root) {
       "used when no policy matches"
     );
     routingFieldInto(strategyBody, byName.default_strategy, { label: "Strategy" });
+    // State-aware routing item 2: legacy per-strategy rules vs estimated
+    // finish time (strategy becomes a preset). Opt-in this minor.
+    routingFieldInto(strategyBody, byName.scoring, { label: "Scoring" });
     defaults.appendChild(strategyCell);
 
     const limitsCell = el("div");

@@ -156,6 +156,9 @@ class StatusMixin:
             "backends": [b.model_dump(mode="json") for b in self.pool.backends],
             "peers": self.swarm.all_peer_urls(),
             "routing_strategy": self.config.routing.default_strategy,
+            # Item 2: advertised for peer_config_warnings drift only;
+            # follow_gateway does NOT adopt it (scoring is per-gateway).
+            "routing_scoring": self.config.routing.scoring,
             "routed_requests": dict(self.pool.routed_counts),
             "capacity_rejections": dict(self.pool.capacity_rejections),
             "source_requests": dict(self._source_counts),
@@ -302,6 +305,16 @@ class StatusMixin:
                     f"peer {name} runs strategy '{peer.routing_strategy}' "
                     f"but this agent runs '{my_strategy}' — set both to the "
                     "same value (or 'auto') unless intentional"
+                )
+            if (
+                peer.routing_scoring
+                and peer.routing_scoring != self.config.routing.scoring
+            ):
+                warnings.append(
+                    f"peer {name} runs scoring '{peer.routing_scoring}' but "
+                    f"this agent runs '{self.config.routing.scoring}' — each "
+                    "gateway scores its own picks, so this is legal; set both "
+                    "the same unless you are A/B testing"
                 )
             if coordinator_on:
                 if (

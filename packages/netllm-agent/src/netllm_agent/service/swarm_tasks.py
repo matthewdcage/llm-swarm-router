@@ -102,6 +102,7 @@ class SwarmTasksMixin:
                 hostname=payload.get("hostname", ""),
                 backends=payload.get("backends", []),
                 routing_strategy=payload.get("routing_strategy", ""),
+                routing_scoring=str(payload.get("routing_scoring") or ""),
                 version=payload.get("version", ""),
                 max_concurrency=int(payload.get("max_concurrency", 0) or 0),
                 draining=bool(payload.get("draining", False)),

@@ -80,6 +80,7 @@ class AgentServiceCore:
             agent_role=config.agent.role,
             agent_max_concurrency=config.agent.max_concurrency,
         )
+        self.pool.scoring = config.routing.scoring
         self.swarm = SwarmRegistry(config)
         self._mdns_advertiser = None
         self._mdns_browser = None
@@ -143,6 +144,7 @@ class AgentServiceCore:
             1, routing.spillover_max_local_in_flight
         )
         self.pool.model_aliases = routing.model_aliases
+        self.pool.scoring = routing.scoring
         self.pool.model_pools = routing.model_pools
         self.pool.clear_pool_host_bindings()
         self.pool.health_ttl_s = routing.health_ttl_s

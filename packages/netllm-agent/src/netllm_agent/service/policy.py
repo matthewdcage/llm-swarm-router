@@ -17,6 +17,7 @@ from netllm_core.models import (
     HOPS_HEADER,
     LOCAL_ONLY_HEADER,
     MAX_FORWARD_HOPS,
+    SCORING_HEADER,
     STRATEGY_HEADER,
     Backend,
     SourceConfig,
@@ -27,6 +28,7 @@ from netllm_core.routing_policy import (
     resolve_routing,
 )
 from netllm_core.scenarios import Scenario, classify_scenario
+from netllm_core.scoring import estimate_request
 from netllm_core.source_identity import ResolvedSource, resolve_source
 from netllm_sdk_anthropic.client import AnthropicUpstreamError
 from netllm_sdk_openai.client import OpenAIUpstreamError
@@ -178,6 +180,7 @@ class PolicyMixin:
             header_local_only=self._wants_local_only(hdrs),
             header_strategy=hdrs.get(STRATEGY_HEADER),
             header_backend=hdrs.get(BACKEND_PIN_HEADER),
+            header_scoring=hdrs.get(SCORING_HEADER),
             cloud=self.config.cloud,
             source=source,
             scenario=scenario,
@@ -401,4 +404,5 @@ class PolicyMixin:
             api_key=api_key,
             exact_model_only=exact_model_only,
             policy_key=self._policy_key(model, api_format, resolved_source.id),
+            estimate=estimate_request(payload),
         )

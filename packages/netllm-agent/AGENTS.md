@@ -61,6 +61,8 @@ writer), `admin.py`, `metrics.py`, `shard.py`, `request_plan.py`, `candidates.py
 
 - **Profiles + benchmark (item 1b, `service/profiles.py`)**: `bench_model` refuses peer/cloud/anthropic rows and **unloaded models unless `allow_load`** (the only path that measures `load_s`); traffic goes straight to the engine, never the pool, so it never touches telemetry, `routed_counts` or passive EWMAs. `_auto_bench_loop` (60 s) benches one **loaded**, idle (`pool.last_activity` ≥ 30 s, `in_flight` 0, engine queue 0), on-AC model whose profile is missing/stale; overlapped runs are stored stale; failures cool down 1 h; `NETLLM_AUTO_BENCH=0` opts out. Heartbeat adds `machine_profile`; `model_state` rows carry `bench` via `attach_bench_to_state`. `POST /netllm/v1/admin/bench` (admin gate) ← `netllm bench`
 
+- **ETA scoring (item 2)**: `RequestPlan.estimate` (`estimate_request`, ≈4 chars/token) and `ResolvedRouting.scoring` (`routing.scoring`, per-request `x-netllm-scoring: eta|legacy`) flow `_walk_schedule` → `_select_backend_for_request` → every `pool.select_backend` call. Under eta, `local_first` retries keep scoring (load-aware set). Heartbeat advertises `routing_scoring` for `peer_config_warnings` drift only — `follow_gateway` never adopts it. Dashboard select in `routing.js`; macOS picker is a dated control-parity ledger row
+
 ## Extension contract
 
 - **Owns:** the API **surfaces** — `Surface` and `SURFACE_SPECS`

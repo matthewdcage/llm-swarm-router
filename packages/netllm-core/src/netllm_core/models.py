@@ -83,6 +83,7 @@ ProviderId = Literal[
     "openai",
 ]
 ApiFormat = Literal["openai", "anthropic"]
+RoutingScoring = Literal["legacy", "eta"]
 
 # [D14] The proxy surfaces a scenario rule can be scoped to. Mirrors
 # netllm_agent.taxonomy.Surface's values; Responses is deliberately absent
@@ -95,6 +96,8 @@ LOCAL_ONLY_HEADER = "x-netllm-local-only"
 # Per-request routing overrides (optional; strategy must be a RoutingStrategy).
 STRATEGY_HEADER = "x-netllm-strategy"
 BACKEND_PIN_HEADER = "x-netllm-backend"
+# Per-request scoring override (state-aware routing item 2): "eta" | "legacy".
+SCORING_HEADER = "x-netllm-scoring"
 # Hop counter set on agent→agent forwards. Backstop loop guard in case a
 # peer ignores or strips the local-only header.
 HOPS_HEADER = "x-netllm-hops"
@@ -406,6 +409,13 @@ class RoutingConfig(ConfigModel):
     # are in flight locally; at or above it, spill to a LAN peer only
     # when that peer is strictly less loaded.
     spillover_max_local_in_flight: int = Field(default=2, ge=1)
+    # State-aware routing item 2 (docs/state-aware-routing-plan.md):
+    # "eta" picks the candidate with the earliest estimated finish time
+    # (queue, prefill/decode speed, cold load, RTT); strategy names become
+    # presets (local_spillover/local_first add a remote bias). "legacy" =
+    # today's per-strategy rules. spillover_max_local_in_flight is inert
+    # under "eta". Opt-in this minor; the default flips next minor.
+    scoring: RoutingScoring = "legacy"
     # Gateway-led mesh capacity coordinator (opt-in). When "gateway" and
     # agent.role is gateway, selection uses gossiped peer admission policy.
     mesh_coordinator: MeshCoordinatorMode = "off"

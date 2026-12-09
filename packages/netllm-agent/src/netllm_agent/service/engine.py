@@ -168,6 +168,8 @@ async def _walk_schedule(
             cloud_provider_allowlist=routing.cloud_provider_allowlist,
             extra_candidates=list(schedule.extra_candidates),
             required_capability=plan.required_capability,
+            scoring=routing.scoring,
+            estimate=plan.estimate,
         )
         if backend is None:
             break

@@ -6,6 +6,7 @@ import hashlib
 import logging
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from netllm_core.capabilities import model_capability
 from netllm_core.health import (
@@ -30,6 +31,13 @@ from netllm_core.models import (
     MeshCoordinatorMode,
     ModelPool,
     RoutingStrategy,
+)
+from netllm_core.scoring import (
+    ETA_STRATEGIES,
+    RequestEstimate,
+    ScoreCandidate,
+    filter_fit,
+    score_candidates,
 )
 
 logger = logging.getLogger(__name__)
@@ -131,6 +139,12 @@ class RouterPool:
         # time.monotonic() of the last acquire: "is this node idle?" for the
         # automatic baseline benchmark (item 1b). 0 = never.
         self.last_activity = 0.0
+        # State-aware routing item 2: "legacy" | "eta" (routing.scoring),
+        # overridable per call. last_eta_decision is the most recent ETA
+        # pick with its components — for status/debugging only.
+        self.scoring = "legacy"
+        self.eta_decisions = 0
+        self.last_eta_decision: dict[str, Any] | None = None
 
     def _prune_model_state(self) -> None:
         self.model_state.prune({b.id for b in self._backends})
@@ -671,9 +685,14 @@ class RouterPool:
         cloud_provider_allowlist: frozenset[str] | None = None,
         extra_candidates: list[Backend] | None = None,
         required_capability: str | None = None,
+        scoring: str | None = None,
+        estimate: RequestEstimate | None = None,
     ) -> Backend | None:
+        use_eta = (scoring or self.scoring) == "eta"
+        substitute_ids: set[str] = set()
         if (
-            not local_only
+            not use_eta
+            and not local_only
             and not exact_model_only
             and strategy == "local_spillover"
             and self.resolver.request_in_enabled_group(model)
@@ -702,11 +721,27 @@ class RouterPool:
             # and inject wrong pool substitutions (e.g. nemotron/bge answering
             # for gemma) that then won local_spillover over peers serving the
             # requested model.
-            mesh_candidates = self.backends_for_model(
-                model,
-                exact_model_only=exact_model_only,
-                extra_candidates=extra_candidates,
-            )
+            mesh_candidates: list[Backend] = []
+            if (
+                use_eta
+                and not exact_model_only
+                and self.resolver.request_in_enabled_group(model)
+            ):
+                # ETA replaces the pooled local_spillover tier logic: literal
+                # hosts and pool substitutes compete in one scored list, the
+                # substitutes carrying SUBSTITUTE_PENALTY_S.
+                literal, overflow = self._collect_literal_and_overflow(
+                    model, extra_candidates=extra_candidates
+                )
+                if literal:
+                    mesh_candidates = literal + overflow
+                    substitute_ids = {b.id for b in overflow}
+            if not mesh_candidates:
+                mesh_candidates = self.backends_for_model(
+                    model,
+                    exact_model_only=exact_model_only,
+                    extra_candidates=extra_candidates,
+                )
             local = [b for b in mesh_candidates if b.local]
             remote = [b for b in mesh_candidates if not b.local]
             all_candidates = local + remote
@@ -786,6 +821,23 @@ class RouterPool:
             if remotes:
                 all_candidates = remotes
 
+        if use_eta:
+            inputs = filter_fit(
+                self._score_inputs(
+                    model,
+                    all_candidates,
+                    exact_model_only=exact_model_only,
+                    substitute_ids=substitute_ids,
+                ),
+                estimate or RequestEstimate(),
+            )
+            if strategy in ETA_STRATEGIES:
+                return self._eta_pick(inputs, estimate or RequestEstimate(), strategy)
+            # round_robin / failover / batch_shard keep their ordering
+            # contract; they only lose context misfits.
+            keep = {c.backend.id for c in inputs}
+            all_candidates = [b for b in all_candidates if b.id in keep]
+
         if strategy == "auto":
             # Shard-context requests are mapped to batch_shard by the
             # agent before reaching the pool; everything else balances
@@ -854,6 +906,72 @@ class RouterPool:
             return all_candidates[idx]
 
         return all_candidates[0]
+
+    def _score_inputs(
+        self,
+        model: str,
+        candidates: list[Backend],
+        *,
+        exact_model_only: bool,
+        substitute_ids: set[str],
+    ) -> list[ScoreCandidate]:
+        """Join each candidate with its model_state rows and peer RTT."""
+        store = self.model_state
+        out: list[ScoreCandidate] = []
+        for b in candidates:
+            try:
+                served = self.resolver.upstream_model(
+                    model, b, exact_model_only=exact_model_only
+                )
+            except Exception:
+                served = model
+            rows = [
+                st
+                for name in dict.fromkeys((served or model, model))
+                if (st := store.get(b.id, name)) is not None
+            ]
+            out.append(
+                ScoreCandidate(
+                    backend=b,
+                    states=rows,
+                    rtt_ms=store.rtt_ms.get(b.id, 0.0),
+                    substitute=b.id in substitute_ids,
+                )
+            )
+        return out
+
+    def _eta_pick(
+        self,
+        inputs: list[ScoreCandidate],
+        estimate: RequestEstimate,
+        strategy: str,
+        *,
+        sticky_id: str | None = None,
+    ) -> Backend | None:
+        scored = score_candidates(
+            inputs, estimate, strategy=strategy, sticky_id=sticky_id
+        )
+        if not scored:
+            return None
+        best_eta = min(s.eta_s for s in scored)
+        tied = [s for s in scored if s.eta_s - best_eta <= 1e-6]
+        if len(tied) == 1:
+            pick = tied[0]
+        else:
+            # Same fairness rule as least_load: exact ties rotate instead of
+            # always favouring the first (local) row.
+            pick = tied[self._round_robin_idx % len(tied)]
+            self._round_robin_idx += 1
+        self.eta_decisions += 1
+        self.last_eta_decision = {
+            "backend_id": pick.backend.id,
+            "strategy": strategy,
+            "eta_s": round(pick.eta_s, 3),
+            "parts": {k: round(v, 3) for k, v in pick.parts.items() if v},
+            "speed_source": pick.speed_source,
+            "candidates": {s.backend.id: round(s.eta_s, 3) for s in scored},
+        }
+        return pick.backend
 
     @property
     def mesh_coordinator_enabled(self) -> bool:
