@@ -478,12 +478,18 @@ def _package_install_hint(asset_name: str) -> str | None:
     command, and guessing the wrong one is worse than staying silent.
     """
     name = asset_name.lower()
+    # The package scriptlets only `systemctl daemon-reload` as root, which never
+    # touches the *user* unit the agent runs under, so a running agent kept
+    # serving the old code from replaced files until something restarted it.
+    # try-restart restarts the unit only if it is running: it never starts an
+    # agent the user runs by hand with `netllm serve`.
+    restart = "systemctl --user try-restart netllm"
     if name.endswith(".deb"):
         # apt over dpkg: it resolves dependencies, and the ./ prefix is what
         # makes apt treat the argument as a file rather than a package name.
-        return f"sudo apt install ./{asset_name}"
+        return f"sudo apt install ./{asset_name} && {restart}"
     if name.endswith(".rpm"):
-        return f"sudo dnf install ./{asset_name}"
+        return f"sudo dnf install ./{asset_name} && {restart}"
     if name.endswith(".zip"):
         return None  # Windows: unpacking location is the user's choice
     return None

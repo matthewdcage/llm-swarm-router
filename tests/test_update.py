@@ -121,7 +121,10 @@ def test_linux_package_carries_the_command_that_installs_it() -> None:
     ):
         info = select_asset(_linux_release("netllm_0.5.0.1_amd64.deb"))
     assert info["asset_name"] == "netllm_0.5.0.1_amd64.deb"
-    assert info["upgrade_hint"] == "sudo apt install ./netllm_0.5.0.1_amd64.deb"
+    assert info["upgrade_hint"] == (
+        "sudo apt install ./netllm_0.5.0.1_amd64.deb"
+        " && systemctl --user try-restart netllm"
+    )
 
 
 def test_the_install_hint_matches_the_package_format() -> None:
@@ -131,7 +134,10 @@ def test_the_install_hint_matches_the_package_format() -> None:
         patch("netllm_core.update.platform.machine", return_value="x86_64"),
     ):
         rpm = select_asset(_linux_release("netllm-0.5.0.1.x86_64.rpm"))
-    assert rpm["upgrade_hint"] == "sudo dnf install ./netllm-0.5.0.1.x86_64.rpm"
+    assert rpm["upgrade_hint"] == (
+        "sudo dnf install ./netllm-0.5.0.1.x86_64.rpm"
+        " && systemctl --user try-restart netllm"
+    )
 
     with patch(
         "netllm_core.update.get_upgrade_channel", return_value="windows-service"
