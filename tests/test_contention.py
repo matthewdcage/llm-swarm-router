@@ -122,8 +122,10 @@ def test_burst_splits_across_both_macs_by_learned_parallelism() -> None:
         assert b is not None
         pool.acquire(b)  # in flight until the burst ends
         picks[b.id] += 1
-    assert 3 <= picks[MBP] <= 4, picks
-    assert picks[MINI] == 6 - picks[MBP]
+    # Proportional to aggregate throughput (MBP ~3.4x the Mac mini's), so
+    # 4-5 on the MBP; never 6/0.
+    assert 4 <= picks[MBP] <= 5, picks
+    assert picks[MINI] == 6 - picks[MBP] >= 1
 
 
 def test_learned_parallelism_matches_the_measurements() -> None:
@@ -190,13 +192,16 @@ def test_cold_load_on_a_row_never_seen_before() -> None:
 
 
 def test_long_prompt_prefill_is_not_mistaken_for_a_load() -> None:
+    """On a row with history, a long prefill stays a prefill. (A row's very
+    first sample is the exception: see test_fresh_row_first_sample_*.)"""
     store = ModelStateStore()
+    _single(store, MBP, 0.4, 126.0, 1)
     store.observe(
         MBP, M, latency_s=50.0, ttft_s=45.0, prompt_tokens=40000, completion_tokens=OUT
     )
     row = store.get(MBP, M)
     assert row is not None and row.load_s is None
-    assert row.ttft_ms == pytest.approx(45000.0)
+    assert row.ttft_ms is not None and row.ttft_ms > 400.0
 
 
 def test_retuned_engine_converges_within_a_few_samples() -> None:
@@ -265,3 +270,121 @@ def test_mean_concurrency_is_time_weighted() -> None:
         # Nothing ran: never below 1 (the request itself was running).
         assert pool.mean_concurrency(b.id, 5.0) == 1.0
     assert time.monotonic() > 0
+
+
+# ------------------------------------------------- live replay (5edc1b0)
+#
+# Gateway freshly restarted (empty state), Macs on 0.5.2.0. One pinned
+# 20-token warm-up per node, both cold loads, then default-routed 6- and
+# 10-way bursts of 200-token streams with the splits seen live. Engines
+# simulated by processor sharing at the measured rates: Mac mini ~80 tok/s
+# single, ~1.6 effective slots (6-way ~21 each); MBP ~125 single, ~3.5
+# slots (6-way ~73 each). Before the fix this froze decode/TTFT at the
+# warm-up sample and learned parallel_eff 6.4 / 5.7.
+
+_TRUE = {MINI: (80.0, 1.6), MBP: (125.0, 3.5)}
+_LIVE_SPLITS = [(1, 5), (4, 2), (6, 0), (2, 4), (5, 5), (2, 8), (6, 4), (8, 2)]
+
+
+def _replay_live(store: ModelStateStore) -> None:
+    store.observe(
+        MINI, M, latency_s=8.5, ttft_s=8.31, prompt_tokens=3326, completion_tokens=20
+    )
+    store.observe(
+        MBP, M, latency_s=15.1, ttft_s=14.98, prompt_tokens=9663, completion_tokens=20
+    )
+    for mbp_n, mini_n in _LIVE_SPLITS:
+        for bid, k in ((MBP, mbp_n), (MINI, mini_n)):
+            r1, slots = _TRUE[bid]
+            rate = r1 * min(1.0, slots / k) if k else 0.0
+            for _ in range(k):
+                store.observe(
+                    bid,
+                    M,
+                    latency_s=0.5 + OUT / rate,
+                    ttft_s=0.5,
+                    prompt_tokens=PROMPT,
+                    completion_tokens=OUT,
+                    concurrency=float(k),
+                )
+
+
+def test_fresh_row_first_sample_cold_load_goes_to_load_s() -> None:
+    """Bug 1 acceptance: a fresh row's first sample with TTFT 15 s and 10
+    prompt tokens lands in load_s; ttft_ms / prefill_tps stay None."""
+    store = ModelStateStore()
+    store.observe(
+        MBP, M, latency_s=15.2, ttft_s=15.0, prompt_tokens=10, completion_tokens=20
+    )
+    row = store.get(MBP, M)
+    assert row is not None
+    assert row.ttft_ms is None and row.prefill_tps is None
+    assert row.load_s == pytest.approx(15.0, abs=0.1)
+
+
+def test_fresh_row_first_sample_with_a_big_prompt_is_still_a_load() -> None:
+    """The live case: 3.3k / 9.7k-token warm-ups, 8.3 s / 15.0 s TTFT."""
+    store = ModelStateStore()
+    _replay_live(store)
+    for bid in (MINI, MBP):
+        row = store.get(bid, M)
+        assert row is not None and row.load_s is not None, bid
+        # Never the polluted load sample: None until a single-stream sample.
+        assert row.ttft_ms is None or row.ttft_ms < 1000.0, bid
+        assert row.prefill_tps is None or row.prefill_tps < 400.0
+
+
+def test_a_fresh_but_fast_first_sample_is_not_a_load() -> None:
+    store = ModelStateStore()
+    store.observe(
+        MBP, M, latency_s=2.0, ttft_s=0.4, prompt_tokens=PROMPT, completion_tokens=OUT
+    )
+    row = store.get(MBP, M)
+    assert row is not None and row.load_s is None and row.ttft_ms == 400.0
+
+
+def test_short_completions_never_set_the_decode_rate() -> None:
+    store = ModelStateStore()
+    store.observe(
+        MINI, M, latency_s=0.68, ttft_s=0.5, prompt_tokens=PROMPT, completion_tokens=20
+    )
+    row = store.get(MINI, M)
+    assert row is not None and row.decode_tps is None
+
+
+def test_live_replay_learns_real_parallelism_without_uncontended_samples() -> None:
+    """Bug 2 acceptance: parallel_eff ~1.4-2 (mini) and ~3-4 (MBP), from a
+    sequence where almost every sample was contended."""
+    store = ModelStateStore()
+    _replay_live(store)
+    mini, mbp = store.get(MINI, M), store.get(MBP, M)
+    assert mini is not None and mbp is not None
+    assert 1.3 <= (mini.parallel_eff or 0) <= 2.0, mini.parallel_eff
+    assert 3.0 <= (mbp.parallel_eff or 0) <= 4.0, mbp.parallel_eff
+    # The aggregate (what bursts are scored on) is right even where the
+    # samples can't separate rate from slots (every mini burst ran > 1.6).
+    for row, (r1, slots) in ((mini, _TRUE[MINI]), (mbp, _TRUE[MBP])):
+        assert row.decode_tps is not None and row.parallel_eff is not None
+        assert row.decode_tps * row.parallel_eff == pytest.approx(r1 * slots, rel=0.1)
+    assert mbp.decode_tps == pytest.approx(125.0, rel=0.1)
+
+
+def test_live_replay_then_bursts_split_consistently() -> None:
+    pool = RouterPool()
+    mini_b, mbp_b = _peer(MINI), _peer(MBP)
+    pool.set_backends([mini_b, mbp_b])
+    pool.scoring = "eta"
+    _replay_live(pool.model_state)
+    est = RequestEstimate(prompt_tokens=PROMPT, max_tokens=OUT)
+    for size, (lo, hi) in ((6, (4, 5)), (10, (7, 8)), (6, (4, 5))):
+        picks: Counter[str] = Counter()
+        taken = []
+        for _ in range(size):
+            b = pool.select_backend(M, "least_load", estimate=est)
+            assert b is not None
+            pool.acquire(b)
+            taken.append(b)
+            picks[b.id] += 1
+        assert lo <= picks[MBP] <= hi, (size, picks)
+        for b in taken:
+            pool.release(b)
