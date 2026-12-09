@@ -249,6 +249,9 @@ class AttemptRecorder:
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 engine="" if backend.id.startswith("peer:") else backend.provider,
+                # How contended this request was: its speed is only a
+                # single-stream sample when it (mostly) ran alone.
+                concurrency=pool.mean_concurrency(backend.id, latency_s),
             )
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("model state observe failed for %s: %s", backend.id, exc)

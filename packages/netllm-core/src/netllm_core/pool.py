@@ -6,7 +6,7 @@ import hashlib
 import logging
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 CLOUD_IDLE_PROBE_S = 900.0
 # Session keys remembered for cache-warm affinity (LRU).
 SESSION_SERVED_MAX = 4096
+# acquire/release checkpoints kept per backend for mean_concurrency.
+CONCURRENCY_HISTORY = 512
 
 # Defaults; per-pool values come from [routing] config.
 HEALTH_TTL_S = 30.0
@@ -168,6 +170,12 @@ class RouterPool:
         self.serve_stale_health = False
         # monotonic time each backend last took a request (acquire).
         self._last_used: dict[str, float] = {}
+        # In-flight integral per backend id: checkpoints (t, ∫in_flight dt,
+        # in_flight after t) at every acquire/release, so the mean
+        # concurrency over any recent request lifetime is exact (in_flight
+        # is constant between checkpoints). Feeds the passive samples'
+        # contention level (model_state.observe concurrency=).
+        self._conc: dict[str, deque[tuple[float, float, int]]] = {}
         # Session key -> backend this router last routed it to (LRU). Where
         # the conversation's prefix cache actually is; selection may run in
         # a worker thread, hence the lock.
@@ -344,6 +352,7 @@ class RouterPool:
         backend.in_flight += 1
         self.last_activity = time.monotonic()
         self._last_used[backend.id] = self.last_activity
+        self._conc_tick(backend.id, backend.in_flight, self.last_activity)
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = hops.get(backend.base_url, 0) + 1
@@ -351,9 +360,47 @@ class RouterPool:
     def release(self, backend: Backend) -> None:
         """Mark a request complete on this backend."""
         backend.in_flight = max(0, backend.in_flight - 1)
+        self._conc_tick(backend.id, backend.in_flight, time.monotonic())
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = max(0, hops.get(backend.base_url, 0) - 1)
+
+    def _conc_tick(self, backend_id: str, in_flight: int, now: float) -> None:
+        hist = self._conc.get(backend_id)
+        if hist is None:
+            hist = self._conc[backend_id] = deque(maxlen=CONCURRENCY_HISTORY)
+            hist.append((now, 0.0, in_flight))
+            return
+        t, integral, n = hist[-1]
+        hist.append((now, integral + n * max(0.0, now - t), in_flight))
+
+    def mean_concurrency(self, backend_id: str, duration_s: float) -> float:
+        """Mean in-flight count on a backend over the last ``duration_s``
+        (the request that just finished included). 1.0 when unknown."""
+        hist = self._conc.get(backend_id)
+        now = time.monotonic()
+        if not hist or duration_s <= 0:
+            return 1.0
+        since = now - duration_s
+
+        def integral_at(at: float) -> float | None:
+            prev = None
+            for t, integral, n in hist:
+                if t > at:
+                    break
+                prev = (t, integral, n)
+            if prev is None:
+                return None
+            t, integral, n = prev
+            return integral + n * (at - t)
+
+        start = integral_at(since)
+        end = integral_at(now)
+        if start is None or end is None:
+            # Older than the kept history: the current level is the best
+            # guess left (never below 1 — the request itself was running).
+            return float(max(1, hist[-1][2]))
+        return max(1.0, (end - start) / duration_s)
 
     def mark_failure(
         self,
