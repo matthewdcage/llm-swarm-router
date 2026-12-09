@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 from netllm_core.health import probe_agent_health_sync
+from netllm_core.model_state import ModelState, normalize_model_state
 from netllm_core.models import Backend, BackendHealth, NetllmConfig
 
 from netllm_discovery.lan import is_lan_reachable_agent_url, peer_candidate_listen_urls
@@ -196,6 +197,14 @@ class PeerRecord:
     active_listen_url: str = ""
     # Per-path reachability from the last routing refresh (status/UI).
     address_health: list[dict[str, Any]] = field(default_factory=list)
+    # State-aware routing item 1: the peer's own per-(engine, model) rows.
+    # None = the peer sent no ``model_state`` key (an older build) and the
+    # receiver falls back to its own passive measurements; [] = a newer
+    # peer reporting nothing installed, which is authoritative.
+    model_state: list[ModelState] | None = None
+    # Router-measured RTT (ms) to the active listen URL at the last
+    # multi-path probe; 0 = not measured.
+    rtt_ms: float = 0.0
 
 
 class SwarmRegistry:
@@ -303,6 +312,12 @@ class SwarmRegistry:
             record.active_listen_url = previous.active_listen_url
         if previous.address_health and not record.address_health:
             record.address_health = list(previous.address_health)
+        # A status fetch / scan row carries no model_state; keep the last
+        # heartbeat's report rather than reverting to "unknown".
+        if record.model_state is None and previous.model_state is not None:
+            record.model_state = previous.model_state
+        if not record.rtt_ms and previous.rtt_ms:
+            record.rtt_ms = previous.rtt_ms
 
     def refresh_peer_routing_if_stale(self, *, force: bool = False) -> None:
         """Probe peer candidate URLs and pick the best reachable listen URL."""
@@ -321,9 +336,13 @@ class SwarmRegistry:
             health_rows: list[dict[str, Any]] = []
             active = peer.listen_url.rstrip("/")
             active_kind = ""
+            rtt_ms = 0.0
             for url, kind in candidates:
+                t0 = time.monotonic()
                 status = probe_agent_health_sync(url, headers=headers or None)
                 online = status.get("status") == "online"
+                if online and not active_kind:
+                    rtt_ms = (time.monotonic() - t0) * 1000.0
                 health_rows.append(
                     {
                         "url": url,
@@ -337,6 +356,8 @@ class SwarmRegistry:
                     active_kind = kind
             peer.address_health = health_rows
             peer.active_listen_url = active if active_kind else peer.active_listen_url
+            if rtt_ms:
+                peer.rtt_ms = rtt_ms
 
     def stale_peers(self, max_age_s: float | None = None) -> list[str]:
         max_age = (
@@ -473,6 +494,11 @@ class SwarmRegistry:
                     providers=normalize_peer_providers(data.get("providers")),
                     peer_spillover_max_local_in_flight=spill,
                     peer_max_in_flight_per_backend=per_backend,
+                    model_state=(
+                        normalize_model_state(data.get("model_state"))
+                        if "model_state" in data
+                        else None
+                    ),
                 )
         except Exception as exc:
             logger.debug("peer fetch failed %s: %s", base_url, exc)

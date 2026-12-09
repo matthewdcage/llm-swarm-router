@@ -23,6 +23,7 @@ from netllm_core.mesh_capacity import (
     select_mesh_spillover,
 )
 from netllm_core.model_resolution import ModelResolver
+from netllm_core.model_state import ModelStateStore
 from netllm_core.models import (
     AgentRole,
     Backend,
@@ -123,6 +124,13 @@ class RouterPool:
         self._capability_fallbacks = 0
         # Sticky (group_name, backend_id) -> served upstream id for pool overflow.
         self._pool_host_bindings: dict[tuple[str, str], str] = {}
+        # Per-(backend, model) engine state — the state-aware routing
+        # primitive (docs/state-aware-routing-plan.md item 1). Pruned with
+        # the rows it describes.
+        self.model_state = ModelStateStore()
+
+    def _prune_model_state(self) -> None:
+        self.model_state.prune({b.id for b in self._backends})
 
     def clear_pool_host_bindings(self) -> None:
         """Drop sticky pool→host model picks (after pool config edits)."""
@@ -232,6 +240,7 @@ class RouterPool:
             or bool(b.cloud_provider)
             or b.base_url in keep_urls
         ]
+        self._prune_model_state()
 
     def prune_cloud_provider_rows(self, keep_ids: set[str]) -> None:
         """Drop materialized [cloud.providers.*] rows no longer configured.
@@ -246,6 +255,7 @@ class RouterPool:
         self._backends = [
             b for b in self._backends if not b.cloud_provider or b.id in keep_ids
         ]
+        self._prune_model_state()
 
     def prune_peer_rows(self, keep_urls: set[str]) -> None:
         """Drop peer-agent rows no longer present in the swarm registry.
@@ -264,6 +274,7 @@ class RouterPool:
         self._backends = [b for b in self._backends if b.base_url not in gone]
         for url in gone:
             self._own_peer_hops.pop(url, None)
+        self._prune_model_state()
 
     def backend_by_id(self, ref: str) -> Backend | None:
         """Resolve a pin reference: backend id, peer agent id, or base URL."""
@@ -379,7 +390,12 @@ class RouterPool:
             return cached.online
         probe_key = backend.resolve_api_key() or None
         if backend.id.startswith("peer:"):
+            t0 = time.monotonic()
             status = probe_agent_health_sync(backend.base_url)
+            if is_online(status):
+                self.model_state.observe_rtt(
+                    backend.id, (time.monotonic() - t0) * 1000.0
+                )
         elif backend.api_format == "anthropic":
             # Prefer a model this backend is known to serve, so the Messages
             # fallback (only reached when the provider has no /v1/models) does

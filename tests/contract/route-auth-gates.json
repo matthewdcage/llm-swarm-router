@@ -182,6 +182,13 @@
       "added_for": "UI-7a cloud key state: the only route that can certify a cloud credential, and it both reads a submitted key and writes config -- admin, like every other config writer."
     },
     {
+      "path": "/netllm/v1/model-state",
+      "method": "GET",
+      "handler": "netllm_model_state",
+      "gate": "require_read_access",
+      "added_for": "State-aware routing item 1: mesh-wide per-(node, model) state, read-only like /netllm/v1/status which already carries the local rows."
+    },
+    {
       "path": "/netllm/v1/status/quick",
       "method": "GET",
       "handler": "netllm_status_quick",

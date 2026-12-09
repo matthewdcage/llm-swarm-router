@@ -183,6 +183,12 @@ class StatusMixin:
             # keys are how a peer learns what this machine serves and where
             # else it answers. Additive: an older peer ignores both.
             "providers": self.local_provider_summary(),
+            # State-aware routing item 1: per-(engine, model) state for this
+            # node's own engines. Additive; an older peer ignores it, and a
+            # receiver distinguishes "key absent" (old sender) from "rows: []".
+            "model_state": self.pool.model_state.to_wire(
+                self.local_state_backend_ids()
+            ),
             "also_reachable_at": self.own_alternate_urls(),
             # UI-4a. The same addresses, classified and ordered
             # (`netllm_discovery.lan.ADDRESS_KINDS`), so a client can tell a
@@ -234,6 +240,32 @@ class StatusMixin:
         if omlx_admin:
             payload["omlx_admin_url"] = omlx_admin
         return payload
+
+    def model_state_payload(self) -> dict[str, Any]:
+        """Mesh-wide model state for ``GET /netllm/v1/model-state``."""
+        store = self.pool.model_state
+        local_ids = self.local_state_backend_ids()
+        hostnames = {
+            f"peer:{p.agent_id}": p.hostname or p.agent_id
+            for p in self.swarm.peers.values()
+        }
+        rows = []
+        for state in sorted(
+            store.all_rows(), key=lambda r: (r.backend_id not in local_ids, r.key)
+        ):
+            row = state.to_wire()
+            row["node"] = (
+                self.config.agent.hostname
+                if state.backend_id in local_ids
+                else hostnames.get(state.backend_id, state.backend_id)
+            )
+            row["scope"] = "local" if state.backend_id in local_ids else "remote"
+            rows.append(row)
+        return {
+            "v": 1,
+            "rows": rows,
+            "rtt_ms": {bid: round(ms, 1) for bid, ms in store.rtt_ms.items()},
+        }
 
     def peer_config_warnings(self) -> list[str]:
         """Config/version drift between this agent and live peers.

@@ -116,6 +116,12 @@
       ]
     },
     {
+      "path": "/netllm/v1/model-state",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
       "path": "/netllm/v1/peers",
       "methods": [
         "GET"

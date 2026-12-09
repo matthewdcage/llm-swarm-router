@@ -16,6 +16,7 @@ dependency graph found (dependency-graph.md §1.4).
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -29,10 +30,13 @@ from netllm_core.models import (
     Backend,
 )
 from netllm_core.source_identity import resolve_source
+from netllm_discovery.engine_state import AUTHORITATIVE_PROVIDERS, poll_engine_state
 from netllm_discovery.local import (
+    _is_loopback_target,
     loopback_async_client,
     scan_local_providers,
     scan_results_to_backends,
+    verifying_async_client,
 )
 from netllm_discovery.strata import (
     StrataCapacityError,
@@ -45,6 +49,8 @@ from netllm_sdk_openai.errors import OpenAIUpstreamError
 from netllm_agent.metrics import BACKEND_HEALTH, BACKEND_IN_FLIGHT
 
 from .cloud import LEGACY_CLOUD_BACKEND_IDS
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["BackendsMixin", "scan_local_providers"]
 
@@ -105,6 +111,7 @@ class BackendsMixin:
             if p.agent_id != self.config.agent.agent_id
         }
         self.pool.set_peer_capacity(peer_capacity)
+        self._ingest_peer_model_state()
         # The registry is authoritative for peers: rows for peers it no
         # longer tracks must not linger in the pool.
         self.pool.prune_peer_rows({b.base_url for b in remote})
@@ -183,6 +190,76 @@ class BackendsMixin:
             raise OpenAIUpstreamError(str(exc), status_code=502) from exc
         if backend.health is not None:
             backend.health.engine_loaded = True
+
+    def _ingest_peer_model_state(self) -> None:
+        """Hand heartbeat-reported peer state + RTT to the pool's store."""
+        store = self.pool.model_state
+        for peer in self.swarm.peers.values():
+            if peer.agent_id == self.config.agent.agent_id:
+                continue
+            bid = f"peer:{peer.agent_id}"
+            if peer.model_state is not None:
+                store.set_peer_rows(bid, peer.model_state)
+            if peer.rtt_ms > 0:
+                store.observe_rtt(bid, peer.rtt_ms)
+                # Consumed: the registry re-measures every refresh interval,
+                # and folding the same sample in twice would skew the EWMA.
+                peer.rtt_ms = 0.0
+
+    def local_state_backend_ids(self) -> set[str]:
+        """Rows whose model state this node owns and advertises.
+
+        Local engines only: peer rows are someone else's report (re-gossiping
+        them would echo state around the mesh) and cloud rows have no engine.
+        """
+        return {
+            b.id
+            for b in self.pool.backends
+            if b.local and not b.cloud_provider and not b.id.startswith("peer:")
+        }
+
+    async def poll_engine_states(self) -> int:
+        """One read-only probe pass over local engines into ``pool.model_state``.
+
+        Returns the number of backends that answered. Never triggers
+        inference (engine_state module contract). Failures leave the store
+        untouched: "no answer" is not "nothing loaded".
+        """
+        rows = [
+            b
+            for b in self.pool.backends
+            if b.enabled and b.id in self.local_state_backend_ids()
+        ]
+        if not rows:
+            return 0
+        answered = 0
+        async with (
+            loopback_async_client() as local_client,
+            verifying_async_client() as remote_client,
+        ):
+            for b in rows:
+                client = (
+                    local_client if _is_loopback_target(b.base_url) else remote_client
+                )
+                try:
+                    states = await poll_engine_state(
+                        b.provider,
+                        b.base_url,
+                        client,
+                        api_key=b.resolve_api_key(),
+                    )
+                except Exception as exc:  # defensive: a parser bug must not
+                    logger.debug("engine state poll %s failed: %s", b.id, exc)
+                    continue
+                if states is None:
+                    continue
+                answered += 1
+                self.pool.model_state.apply_probe(
+                    b.id,
+                    states,
+                    authoritative=b.provider in AUTHORITATIVE_PROVIDERS,
+                )
+        return answered
 
     def invalidate_local_scan_cache(self) -> None:
         """Drop the TTL-cached provider scan.

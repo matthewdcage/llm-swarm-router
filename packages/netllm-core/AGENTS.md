@@ -43,6 +43,8 @@ Key modules: `config.py`, `routing_policy.py`, `pool.py`, `model_resolution.py`,
 - **`resolve_routing(..., cloud=…)`**: `cloud.enabled=False` hard-disables cloud regardless of policy; `cloud.fallback="none"` suppresses the *default* cloud-allowed stance but an explicit `allow_cloud` policy still opts a route in; `cloud.fallback="local"` sets `cloud_leads=True` (cloud tried before local/peer mesh)
 - **`config_guards.py`**: post-merge write-path guards shared by the dashboard, `netllm config import`, and targeted CLI mutators (`sources toggle`, `connect --toggle`, `ignore add/remove`). `apply_config_guards(..., patch=...)` runs `enforce_cloud_provider_verification` only when `patch` is `None` or contains a `cloud` key — so a section-scoped dashboard save (Network-only) does not re-warn about unverified providers the user did not touch. `validate_elevated_sources` and LAN mesh defaults still run on every write. See [docs/config-guards-audit.md](../../docs/config-guards-audit.md).
 
+- **`model_state.py` (state-aware routing item 1, [docs/state-aware-routing-plan.md](../../docs/state-aware-routing-plan.md))**: `ModelState` per `(backend_id, model)` with the serving `engine`, installed/loaded, loaded context, passive EWMAs (`prefill_tps`, `decode_tps`, `ttft_ms`, α=0.2), engine-reported averages (`engine_*_tps`, oMLX), real engine queue, GPU pressure. `ModelStateStore` lives on `RouterPool.model_state` and is pruned with rows (`_prune_model_state` after every `prune_*`). **Merges are field-by-field — `None` never overwrites a known value** (a probe must not wipe a passive EWMA). `apply_probe(authoritative=True)` (Ollama/LM Studio) marks unlisted models unloaded; partial probes only add. `set_peer_rows` **copies** heartbeat rows under `peer:<id>`, keeps the best engine per model, and keeps passive rows as the fallback for older peers. Wire block `{"v": 1, "rows": [...]}` ≤ 64 rows, **local rows only** (no transitive echo); `normalize_model_state` never raises
+
 ## Extension contract
 
 - **Owns:** `CLOUD_PROVIDERS` (`cloud_providers.py`), `LOCAL_PROVIDERS`
@@ -88,4 +90,4 @@ Key modules: `config.py`, `routing_policy.py`, `pool.py`, `model_resolution.py`,
 
 None — flat `src/netllm_core/` package.
 
-Updated: 2026-08-11 (config_guards cloud verification scoped to cloud patches)
+Updated: 2026-12-09 (model_state.py — state-aware routing phase 1a)

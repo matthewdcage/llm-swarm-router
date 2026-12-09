@@ -81,6 +81,17 @@ POST_BASELINE_ROUTES: tuple[dict[str, object], ...] = (
         "gate": "require_read_access",
         "added_for": "Lightweight status snapshot for fast UI polling.",
     },
+    {
+        "path": "/netllm/v1/model-state",
+        "method": "GET",
+        "handler": "netllm_model_state",
+        "gate": "require_read_access",
+        "added_for": (
+            "State-aware routing item 1: mesh-wide per-(node, model) state, "
+            "read-only like /netllm/v1/status which already carries the "
+            "local rows."
+        ),
+    },
 )
 
 

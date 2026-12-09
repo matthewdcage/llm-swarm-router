@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import typer
@@ -28,6 +29,7 @@ from netllm_cli.ui import (
     firewall_hints,
     listen_url,
     mdns_available,
+    model_state_table,
     models_table,
     offline_provider_hints,
     peers_table,
@@ -516,6 +518,11 @@ def drain(
 def status(
     config: Path | None = typer.Option(None, "--config"),
     url: str | None = typer.Option(None, "--url", help="Agent base URL"),
+    models: bool = typer.Option(
+        False,
+        "--models",
+        help="Also show per-(node, engine, model) state: loaded, context, tok/s, queue",
+    ),
 ) -> None:
     """Show agent, backends, and swarm peers."""
     cfg = load_config(_config_path_option(config))
@@ -527,6 +534,11 @@ def status(
             resp.raise_for_status()
             data = resp.json()
             _print_traffic_window_table(client, base)
+            model_state: dict[str, Any] | None = None
+            if models:
+                ms = client.get(f"{base.rstrip('/')}/netllm/v1/model-state")
+                if ms.status_code == 200:
+                    model_state = ms.json()
     except Exception as exc:
         msg, hints = agent_unreachable_message(base, exc)
         print_error("Agent unreachable", msg, hints=hints)
@@ -586,6 +598,9 @@ def status(
                 "No backends registered — run [cyan]netllm discover[/] on this host",
             ]
         )
+
+    if models:
+        model_state_table(model_state)
 
     peers = data.get("peers") or []
     if peers:

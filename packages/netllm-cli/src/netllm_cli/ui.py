@@ -310,6 +310,70 @@ def models_table(rows: list[dict[str, str]], *, title: str = "Models") -> None:
     console.print(table)
 
 
+def _fmt_num(value: Any, suffix: str = "") -> str:
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, float):
+        return f"{value:,.0f}{suffix}" if value >= 10 else f"{value:.1f}{suffix}"
+    return f"{value}{suffix}"
+
+
+def model_state_table(payload: dict[str, Any] | None) -> None:
+    """Per-(node, engine, model) state from GET /netllm/v1/model-state."""
+    rows = (payload or {}).get("rows") or []
+    if not rows:
+        print_warnings(
+            [
+                "No model state yet — engines report within a few seconds of "
+                "serve starting; peers need a build that sends model_state"
+            ]
+        )
+        return
+    rtt = (payload or {}).get("rtt_ms") or {}
+    table = Table(title="Model state", show_header=True, header_style="bold")
+    for col in (
+        "Node",
+        "Engine",
+        "Model",
+        "Loaded",
+        "Ctx",
+        "pp/s",
+        "tg/s",
+        "TTFT",
+        "Queue",
+        "RTT",
+        "Source",
+    ):
+        table.add_column(col)
+    for r in rows:
+        loaded = r.get("loaded")
+        loaded_s = (
+            "[green]yes[/]" if loaded else "[dim]no[/]" if loaded is False else "?"
+        )
+        queue = None
+        if "queue_running" in r or "queue_waiting" in r:
+            queue = f"{r.get('queue_running', 0)}+{r.get('queue_waiting', 0)}"
+        pp = r.get("prefill_tps") or r.get("engine_prefill_tps")
+        tg = r.get("decode_tps") or r.get("engine_decode_tps")
+        ctx = r.get("context_len")
+        table.add_row(
+            str(r.get("node", r.get("backend_id", ""))),
+            str(r.get("engine") or "—"),
+            str(r.get("model", "")),
+            loaded_s,
+            f"{ctx // 1024}k"
+            if isinstance(ctx, int) and ctx >= 1024
+            else _fmt_num(ctx),
+            _fmt_num(pp),
+            _fmt_num(tg),
+            _fmt_num(r.get("ttft_ms"), " ms"),
+            queue or "—",
+            _fmt_num(rtt.get(r.get("backend_id", "")), " ms"),
+            str(r.get("source", "")),
+        )
+    console.print(table)
+
+
 def peers_table(peers: list[dict[str, Any]], *, title: str) -> None:
     table = Table(title=title, show_header=True, header_style="bold")
     table.add_column("Agent")
