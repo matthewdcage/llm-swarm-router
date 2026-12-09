@@ -106,4 +106,5 @@ Key modules: `config.py`, `routing_policy.py`, `pool.py`, `model_state.py`, `sco
 
 None — flat `src/netllm_core/` package.
 
-Updated: 2026-12-09 (usage_signals.py — exact engine usage signals, hidden-prompt overhead)
+- **`update.py` release check:** `/update/check` never raises for feed failures. Network errors, non-200 responses (rate limit called out by name) and unreadable JSON become `error` text via `ReleaseCheckError`. Asset names are pinned to `release.yml` by `tests/test_update.py` (`_published_release`). Linux picks `.deb` vs `.rpm` by the host package manager (dpkg first) and offers no package off x86_64. A non-editable `source` install on win32 is the portable zip (`windows-zip` channel), not a checkout. `can_auto_install` requires a matched DMG **and** a 64-hex sidecar digest. `sha256` is only ever a 64-hex digest, never a proxy's HTML page
+Updated: 2026-12-09 (update.py audit: failure messages, per-OS asset selection, verified-only auto-install; usage_signals.py: exact engine usage signals, hidden-prompt overhead)
