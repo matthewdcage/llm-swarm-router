@@ -51,6 +51,8 @@ Key modules: `config.py`, `routing_policy.py`, `pool.py`, `model_resolution.py`,
 
 - **`session_affinity.py` (item 3)**: `session_affinity(payload, headers, model)` → `(key, cached_prefix_tokens)`; `x-netllm-session` header > `metadata.user_id`/`user` + first user message > `sha256(model‖system‖first user msg[:4 KiB])`. Cached prefix = every message before the newest (0 on a first turn). In `_eta_pick`, the sticky node is the HRW owner among **post-filter** candidates, gets the prefix discount, and is kept while `eta ≤ best × 1.5 + 2 s` (`sticky_hits`/`sticky_yields` on the pool). round_robin/failover/batch_shard ignore the key
 
+- **Connect-failure cooldown**: `health.is_connect_failure(exc)` walks `__cause__`/`__context__` for `httpx.ConnectError`/`ConnectTimeout`/SDK `APIConnectionError` (not read timeouts). `RouterPool.mark_failure(connect_error=True)` benches a **non-peer** row offline at once (counted in `pool.connect_cooldowns`); the `offline_retry_s` re-probe is the exit. 5xx and peer rows keep the `max_backend_failures` rule
+
 ## Extension contract
 
 - **Owns:** `CLOUD_PROVIDERS` (`cloud_providers.py`), `LOCAL_PROVIDERS`

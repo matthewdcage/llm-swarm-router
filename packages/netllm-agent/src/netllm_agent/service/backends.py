@@ -16,6 +16,7 @@ dependency graph found (dependency-graph.md §1.4).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Mapping
@@ -59,6 +60,20 @@ __all__ = ["BackendsMixin", "scan_local_providers"]
 
 class BackendsMixin:
     """Discovery, pool refresh, health publish and upstream clients."""
+
+    async def warm_peer_health(self) -> None:
+        """Probe peers that have never been probed (or are due) in the
+        background, so a heartbeating peer never sits in "unknown" and
+        selection finds its health already cached instead of paying a sync
+        probe — or skipping it. Live (2026-12-09): a reachable, heartbeating
+        MacBook Pro showed ``unknown`` / ``last_check: null`` for 20+ min
+        after a gateway restart and served none of 6 concurrent requests.
+        Non-forced: fresh cache entries are left alone (``health_ttl_s``).
+        """
+        if not self.config.routing.allow_remote:
+            return
+        self.pool.merge_backends(self.swarm.peer_agent_backends())
+        await asyncio.to_thread(self.pool.refresh_peer_health)
 
     async def refresh_local_backends(
         self,

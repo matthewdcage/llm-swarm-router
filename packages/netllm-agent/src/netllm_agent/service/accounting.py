@@ -13,6 +13,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
+from netllm_core.health import is_connect_failure
 from netllm_core.pool import is_capacity_error
 
 from netllm_agent.metrics import (
@@ -290,6 +291,7 @@ class AttemptRecorder:
             backend,
             capacity=is_capacity_error(status_code, str(exc)),
             status_code=status_code,
+            connect_error=is_connect_failure(exc),
         )
         REQUESTS_TOTAL.labels(
             backend=backend.base_url, model=model, status="error"

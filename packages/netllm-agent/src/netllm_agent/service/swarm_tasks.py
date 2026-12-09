@@ -246,6 +246,7 @@ class SwarmTasksMixin:
         while True:
             try:
                 await self.poll_engine_states()
+                await self.warm_peer_health()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

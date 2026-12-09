@@ -152,6 +152,8 @@ class RouterPool:
         # that yielded because it was much slower (full nodes are filtered
         # out by the caps before scoring and never count as either).
         self.sticky_hits = 0
+        # Backends benched at once because nothing was listening.
+        self.connect_cooldowns: dict[str, int] = {}
         self.sticky_yields = 0
 
     def _prune_model_state(self) -> None:
@@ -339,6 +341,7 @@ class RouterPool:
         *,
         capacity: bool = False,
         status_code: int | None = None,
+        connect_error: bool = False,
     ) -> None:
         if capacity:
             # Backend is healthy but full (busy reload, rate limit,
@@ -356,7 +359,18 @@ class RouterPool:
         key = backend.cache_key()
         entry = self._health_cache.setdefault(key, _HealthEntry())
         entry.failures += 1
-        if entry.failures >= self.max_failures:
+        # Nothing listening: cool down now instead of after max_failures
+        # tries. A dead engine shows 0 in flight, so load-aware selection
+        # would otherwise keep picking it (live: 43 "Connection error"
+        # attempts in 24 min with max_backend_failures = 20). The offline
+        # re-probe (offline_retry_s) is the cooldown's exit. Peer rows keep
+        # the N-failure rule: they have alternate paths and heartbeats.
+        immediate = connect_error and not backend.id.startswith("peer:")
+        if immediate:
+            self.connect_cooldowns[backend.id] = (
+                self.connect_cooldowns.get(backend.id, 0) + 1
+            )
+        if immediate or entry.failures >= self.max_failures:
             entry.online = False
             # Stamp the trip time so the offline re-probe window
             # (offline_retry_s) counts from now, not the last probe.
