@@ -70,13 +70,29 @@ _COLD_LOAD_TTFT_RATIO = 4.0
 _COLD_LOAD_MAX_PROMPT = 4096
 # Optimistic prefill rate for "what could prefill explain" (unknown row).
 _COLD_LOAD_PREFILL_TPS = 1000.0
+# A row's very first sample (nothing measured, not known loaded): after a
+# router restart this is exactly when a model is most likely cold, and the
+# rules above have nothing to compare against. Live: first requests to
+# freshly restarted rows took 8.3 s (3.3k-token prompt) and 15.0 s (9.7k
+# tokens), and both were filed as TTFT/prefill. So the first sample counts
+# as a load when TTFT exceeds what a fast prefill could explain by this much,
+# at any prompt size.
+FRESH_ROW_LOAD_EXCESS_S = 3.0
+_FRESH_ROW_PREFILL_TPS = 2000.0
+# Decode samples need enough tokens to say anything: short completions on
+# speculative/MTP engines decode far faster per token than long ones (live:
+# a 20-token warm-up read 113 tok/s on an ~80 tok/s engine).
+DECODE_SAMPLE_MIN_TOKENS = 64
+# Joint (single-stream rate, parallelism) fit over this many recent samples.
+FIT_WINDOW = 24
+_FIT_GRID_STEP = 0.05
 # Fast adaptation: this many consecutive samples more than DRIFT_RATIO off
 # the pre-drift value (same direction) replace the EWMA with their median,
 # so a retuned engine is learned in a few requests, not dozens.
 DRIFT_RATIO = 2.0
 DRIFT_SAMPLES = 3
 # Never merged from another row (identity, or process-local tracking).
-_LOCAL_ONLY_FIELDS = ("backend_id", "model", "drift", "parallel_acc")
+_LOCAL_ONLY_FIELDS = ("backend_id", "model", "drift", "fit_window")
 # Fields reset when an engine's settings fingerprint changes.
 _PASSIVE_FIELDS = (
     "prefill_tps",
@@ -166,9 +182,10 @@ class ModelState:
     drift: dict[str, tuple[float, list[float]]] = field(
         default_factory=dict, repr=False, compare=False
     )
-    # parallel_eff accumulators (EWMA of c·S1, EWMA of latency); local only.
-    parallel_acc: tuple[float, float] | None = field(
-        default=None, repr=False, compare=False
+    # Recent (mean concurrency, per-request decode tok/s) samples behind the
+    # joint fit of decode_tps and parallel_eff; local only.
+    fit_window: list[tuple[float, float]] = field(
+        default_factory=list, repr=False, compare=False
     )
 
     @property
@@ -199,7 +216,7 @@ class ModelState:
     def to_wire(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for f in fields(self):
-            if f.name in ("drift", "parallel_acc"):
+            if f.name in ("drift", "fit_window"):
                 continue
             value = getattr(self, f.name)
             if value is None or value == "":
@@ -356,12 +373,10 @@ class ModelStateStore:
             load_s = _cold_load_s(state, ttft_s, prompt_tokens)
             if load_s is not None:
                 state.load_s = _ewma(state.load_s, load_s)
-            elif concurrency <= SINGLE_STREAM_MAX_CONCURRENCY:
-                _fold_single_stream(
-                    state, latency_s, ttft_s, prompt_tokens, completion_tokens
-                )
             else:
-                _fold_contended(
+                if concurrency <= SINGLE_STREAM_MAX_CONCURRENCY:
+                    _fold_first_token(state, ttft_s, prompt_tokens)
+                _add_decode_sample(
                     state,
                     latency_s,
                     ttft_s,
@@ -424,7 +439,7 @@ class ModelStateStore:
                     backend_id=backend_id,
                     source="peer",
                     drift={},
-                    parallel_acc=None,
+                    fit_window=[],
                 )
                 existing = self._rows.get((backend_id, model))
                 if (
@@ -587,7 +602,7 @@ def _reset_passive(state: ModelState) -> None:
     for name in _PASSIVE_FIELDS:
         setattr(state, name, None)
     state.drift.clear()
-    state.parallel_acc = None
+    state.fit_window = []
     state.samples = 0
     state.source = "+".join(p for p in state.source.split("+") if p != "passive")
 
@@ -598,6 +613,9 @@ def _cold_load_s(
     """Seconds of model load hidden in this TTFT, or None for a normal one."""
     if ttft_s is None or ttft_s <= 0:
         return None
+    if state.samples == 0 and state.loaded is not True:
+        excess = ttft_s - max(0, prompt_tokens) / _FRESH_ROW_PREFILL_TPS
+        return excess if excess >= FRESH_ROW_LOAD_EXCESS_S else None
     if prompt_tokens > _COLD_LOAD_MAX_PROMPT and state.loaded is not False:
         return None
     prefill_tps = state.prefill_tps or _COLD_LOAD_PREFILL_TPS
@@ -613,29 +631,19 @@ def _cold_load_s(
     return excess
 
 
-def _fold_single_stream(
-    state: ModelState,
-    latency_s: float,
-    ttft_s: float | None,
-    prompt_tokens: int,
-    completion_tokens: int,
+def _fold_first_token(
+    state: ModelState, ttft_s: float | None, prompt_tokens: int
 ) -> None:
-    if ttft_s is not None and ttft_s >= 0:
-        _fold(state, "ttft_ms", ttft_s * 1000.0)
-        if prompt_tokens >= _MIN_TOKENS_FOR_RATE and ttft_s > _MIN_SECONDS_FOR_RATE:
-            _fold(state, "prefill_tps", prompt_tokens / ttft_s)
-        gen_s = latency_s - ttft_s
-        if completion_tokens >= _MIN_TOKENS_FOR_RATE and gen_s > _MIN_SECONDS_FOR_RATE:
-            _fold(state, "decode_tps", completion_tokens / gen_s)
-    elif (
-        completion_tokens >= _MIN_TOKENS_FOR_RATE
-        and latency_s > _MIN_SECONDS_FOR_RATE
-        and prompt_tokens <= completion_tokens
-    ):
-        _fold(state, "decode_tps", completion_tokens / latency_s)
+    """TTFT / prefill from a single-stream sample (under contention TTFT
+    includes queueing, so those samples never feed these)."""
+    if ttft_s is None or ttft_s < 0:
+        return
+    _fold(state, "ttft_ms", ttft_s * 1000.0)
+    if prompt_tokens >= _MIN_TOKENS_FOR_RATE and ttft_s > _MIN_SECONDS_FOR_RATE:
+        _fold(state, "prefill_tps", prompt_tokens / ttft_s)
 
 
-def _fold_contended(
+def _add_decode_sample(
     state: ModelState,
     latency_s: float,
     ttft_s: float | None,
@@ -643,44 +651,83 @@ def _fold_contended(
     completion_tokens: int,
     concurrency: float,
 ) -> None:
-    """Learn effective parallelism from a sample taken under contention.
+    """Record one (concurrency, per-request decode rate) sample and refit.
 
-    Processor-sharing model: with P effective slots and c requests sharing
-    the engine, a request takes S1 · max(1, c / P), where S1 is its
-    single-stream service time, so P ≈ c · S1 / latency.
-
-    Per-sample ratios are biased when the engine queues internally (the
-    router counts queued requests as in flight): early finishers look
-    highly parallel, late ones serial. So P is a ratio of averages,
-    EWMA(c · S1) / EWMA(latency), which weights each request by its
-    duration and tracks the engine's real aggregate throughput (live: an
-    MBP burst of 6 spread over 2.5–8.5 s was ~1.8× single-stream, not the
-    ~3× a mean of per-sample ratios gave).
+    Single-stream and contended samples both count. Under steady contention
+    there may be no uncontended sample at all (live: every burst request
+    ran at mean in-flight > 1.25, so a single 20-token warm-up froze the
+    single-stream rate and parallel_eff came out 6.4 / 5.7 against a real
+    ~1.6 / ~3.5). The fit uses every sample instead (:func:`_fit`).
     """
-    if completion_tokens < _MIN_TOKENS_FOR_RATE or latency_s <= _MIN_SECONDS_FOR_RATE:
+    if completion_tokens < DECODE_SAMPLE_MIN_TOKENS:
         return
-    if state.decode_tps is None:
-        # No single-stream sample yet: bootstrap from this one, undoing the
-        # sharing with a conservative guess at the slots in use.
-        gen_s = latency_s - (ttft_s or 0.0)
-        if gen_s > _MIN_SECONDS_FOR_RATE:
-            slots = min(concurrency, state.parallel_eff or 1.0)
-            state.decode_tps = completion_tokens / gen_s * concurrency / slots
+    if ttft_s is not None and ttft_s >= 0:
+        gen_s = latency_s - ttft_s
+    elif prompt_tokens <= completion_tokens:
+        # Non-streaming: total latency, only when the prompt can't dominate.
+        gen_s = latency_s
+    else:
         return
-    if state.ttft_ms is not None:
-        first_s = state.ttft_ms / 1000.0
-    elif state.prefill_tps:
-        first_s = prompt_tokens / state.prefill_tps
-    else:
-        first_s = 0.0
-    single_s = first_s + completion_tokens / state.decode_tps
-    # Clamp the sample's work to [latency, c · latency]: it cannot show more
-    # parallelism than was in use, or less than serial.
-    work = min(concurrency * latency_s, max(latency_s, concurrency * single_s))
-    if state.parallel_acc is None:
-        num, den = work, latency_s
-    else:
-        num = _ewma(state.parallel_acc[0], work)
-        den = _ewma(state.parallel_acc[1], latency_s)
-    state.parallel_acc = (num, den)
-    state.parallel_eff = max(1.0, num / den)
+    if gen_s <= _MIN_SECONDS_FOR_RATE:
+        return
+    rate = completion_tokens / gen_s
+    window = state.fit_window
+    if state.decode_tps and _drifted(state, concurrency, rate):
+        # The engine changed (retune, other load): forget the old regime.
+        window[:] = window[-(DRIFT_SAMPLES - 1) :]
+    window.append((concurrency, rate))
+    del window[:-FIT_WINDOW]
+    decode, parallel = _fit(window)
+    state.decode_tps = decode
+    if parallel is not None:
+        state.parallel_eff = parallel
+
+
+def _drifted(state: ModelState, concurrency: float, rate: float) -> bool:
+    """True when this and the previous DRIFT_SAMPLES-1 samples all imply a
+    single-stream rate more than DRIFT_RATIO off the current fit, on the
+    same side."""
+    current = state.decode_tps or 0.0
+    if current <= 0:
+        return False
+    parallel = state.parallel_eff or 1.0
+    recent = [*state.fit_window[-(DRIFT_SAMPLES - 1) :], (concurrency, rate)]
+    if len(recent) < DRIFT_SAMPLES:
+        return False
+    implied = [r * max(1.0, c / parallel) for c, r in recent]
+    return all(v > current * DRIFT_RATIO for v in implied) or all(
+        v * DRIFT_RATIO < current for v in implied
+    )
+
+
+def _fit(window: list[tuple[float, float]]) -> tuple[float, float | None]:
+    """Fit ``rate = r1 · min(1, P / c)`` to (c, rate) samples (log space).
+
+    Returns ``(r1, P)``; ``P`` is None when no sample was contended (no
+    information about parallelism). P is searched on [1, max c]: it can't
+    exceed the concurrency it was learned from. When the samples can't
+    separate r1 from P (every sample above P, so only the aggregate r1·P is
+    identifiable), the tie is broken at the geometric middle of the
+    indistinguishable range: the aggregate, which is what bursts are
+    scored on, is right either way.
+    """
+    logs = [(c, math.log(r)) for c, r in window if r > 0]
+    if not logs:
+        return window[-1][1], None
+    max_c = max(c for c, _ in logs)
+    if max_c <= SINGLE_STREAM_MAX_CONCURRENCY:
+        return math.exp(sum(lr for _, lr in logs) / len(logs)), None
+    steps = int((max_c - 1.0) / _FIT_GRID_STEP) + 1
+    results: list[tuple[float, float, float]] = []
+    for i in range(steps + 1):
+        p = min(max_c, 1.0 + i * _FIT_GRID_STEP)
+        shifted = [lr + math.log(max(1.0, c / p)) for c, lr in logs]
+        log_r1 = sum(shifted) / len(shifted)
+        resid = sum((lr - log_r1 - min(0.0, math.log(p / c))) ** 2 for c, lr in logs)
+        results.append((resid, p, log_r1))
+    best = min(r for r, _, _ in results)
+    tied = [(p, lr1) for r, p, lr1 in results if r <= best + 1e-9 + 1e-6 * best]
+    lo, hi = tied[0][0], tied[-1][0]
+    target = math.sqrt(lo * hi)
+    p, log_r1 = min(tied, key=lambda t: abs(math.log(t[0] / target)))
+    return math.exp(log_r1), p
