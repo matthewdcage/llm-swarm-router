@@ -315,7 +315,7 @@ class StatusMixin:
         return {
             "v": 1,
             "rows": rows,
-            "rtt_ms": {bid: round(ms, 1) for bid, ms in store.rtt_ms.items()},
+            "rtt_ms": {bid: round(ms, 1) for bid, ms in store.rtt_snapshot().items()},
             "machines": machines,
             "last_eta_decision": self.pool.last_eta_decision,
         }

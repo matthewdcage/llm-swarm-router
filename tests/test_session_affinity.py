@@ -141,6 +141,8 @@ def test_sticky_yields_when_much_slower_and_skips_when_full() -> None:
         prompt_tokens=3000, cached_prefix_tokens=2800, session_key=key
     )
 
+    # Turn 1 went to the sticky node, so it holds the prefix cache.
+    pool._note_session_served(key, sticky)  # noqa: SLF001
     # One request ahead makes the sticky node a little slower than the idle
     # one (≈21.8 s vs ≈20.2 s) — within hysteresis, so it holds.
     pool.backend_by_id(sticky).in_flight = 1
@@ -294,6 +296,7 @@ def test_long_conversation_holds_cache_through_a_short_queue() -> None:
     pool = _pool(_b("mini"), _b("mbp"))
     key = "pi-session"
     sticky = _sticky_for(key, ["mini", "mbp"])
+    pool._note_session_served(key, sticky)  # noqa: SLF001
     pool.backend_by_id(sticky).in_flight = 1
     turn = RequestEstimate(
         prompt_tokens=45000, cached_prefix_tokens=44000, max_tokens=512, session_key=key
@@ -328,3 +331,24 @@ def test_queue_ahead_is_costed_at_full_prefill() -> None:
     busy = ScoreCandidate(backend=_b("a", in_flight=2))
     [s] = score_candidates([busy], est, sticky_id="a")
     assert s.parts["queue"] > 2 * 30000 / 300 * 0.99, "others' work isn't cached"
+
+
+def test_cache_discount_only_where_the_key_was_actually_served() -> None:
+    """Review nit: a derived key (model + system + first message) collides
+    across unrelated conversations with the same boilerplate opening. A key
+    this router never sent anywhere gets no cached-prefix discount, so a
+    queued owner does not win on a cache it does not have."""
+    pool = _pool(_b("mini"), _b("mbp"))
+    key = "boilerplate-opening"
+    owner = _sticky_for(key, ["mini", "mbp"])
+    other = "mbp" if owner == "mini" else "mini"
+    pool.backend_by_id(owner).in_flight = 1
+    turn = RequestEstimate(
+        prompt_tokens=45000, cached_prefix_tokens=44000, max_tokens=512, session_key=key
+    )
+    assert pool.select_backend(M, "least_load", estimate=turn).id == other
+    # ...and the cache now lives where that turn went: the next turn follows
+    # it even though the key still hashes to the other node.
+    pool.backend_by_id(other).in_flight = 1
+    pool.backend_by_id(owner).in_flight = 0
+    assert pool.select_backend(M, "least_load", estimate=turn).id == other

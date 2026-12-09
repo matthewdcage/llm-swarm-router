@@ -131,3 +131,86 @@ async def test_v1_models_marks_local_vs_relayed_and_skips_probe() -> None:
     assert by_id["m"]["scope"] == "local"
     assert by_id["m"]["nodes"] == ["gateway-box", "mini"]
     assert by_id["gemma"]["scope"] == "remote" and by_id["gemma"]["nodes"] == ["mini"]
+
+
+def test_one_raising_row_does_not_abort_the_health_pass() -> None:
+    """A row whose probe raises is marked offline; the dead row after it is
+    still probed (it must not stay online=True from its stale entry)."""
+    pool = RouterPool()
+    pool.serve_stale_health = True
+    bad, dead = _b("bad"), _b("dead")
+    pool.set_backends([bad, dead])
+
+    def probe(url: str, **_: object) -> dict[str, object]:
+        if "bad" in url:
+            raise RuntimeError("key resolution blew up")
+        return {"status": "offline", "models": []}
+
+    with patch("netllm_core.pool.probe_openai_compat_sync", return_value=ONLINE):
+        _stale(pool, bad)
+        _stale(pool, dead)
+    assert pool.is_healthy(dead) is True, "stale entry says online"
+    with patch("netllm_core.pool.probe_openai_compat_sync", side_effect=probe):
+        assert pool.refresh_stale_health() == 2
+    assert pool.is_healthy(dead) is False
+    assert pool.is_healthy(bad) is False
+    assert bad.health.status == "error"
+
+
+def test_threaded_rtt_writes_never_break_prune() -> None:
+    """Probe threads insert new peer RTT keys while the event loop prunes
+    and serialises the store (live review: a request could 500 with
+    'dictionary changed size during iteration')."""
+    import threading
+
+    from netllm_core.model_state import ModelStateStore
+
+    store = ModelStateStore()
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def writer() -> None:
+        n = 0
+        while not stop.is_set():
+            store.observe_rtt(f"peer:{n % 5000}", 5.0)
+            n += 1
+
+    def reader() -> None:
+        try:
+            for _ in range(3000):
+                store.prune({f"peer:{i}" for i in range(0, 5000, 2)})
+                store.rtt_snapshot()
+                store.to_wire(set())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer) for _ in range(3)]
+    for t in threads:
+        t.start()
+    try:
+        reader()
+    finally:
+        stop.set()
+        for t in threads:
+            t.join()
+    assert errors == []
+
+
+def test_idle_cloud_rows_are_not_polled_in_the_background() -> None:
+    pool = RouterPool()
+    cloud = Backend(
+        id="cloud:openai",
+        base_url="https://api.example.invalid/v1",
+        cloud_provider="openai",
+        local=False,
+        health=BackendHealth(models=["gpt"], status="online"),
+    )
+    pool.set_backends([cloud])
+    with patch(
+        "netllm_core.pool.probe_openai_compat_sync", return_value=ONLINE
+    ) as probe:
+        assert pool.refresh_stale_health() == 0, "never used: not polled"
+        pool.acquire(cloud)
+        pool.release(cloud)
+        assert pool.refresh_stale_health() == 1, "used recently: refreshed"
+    assert probe.call_count == 1
