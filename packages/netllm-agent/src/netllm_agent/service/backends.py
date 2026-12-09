@@ -21,6 +21,7 @@ import logging
 import time
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from netllm_core.mesh_capacity import PeerCapacityView
 from netllm_core.models import (
@@ -61,6 +62,56 @@ __all__ = ["BackendsMixin", "scan_local_providers"]
 class BackendsMixin:
     """Discovery, pool refresh, health publish and upstream clients."""
 
+    async def _revalidate_local_scan(self) -> None:
+        async with self._local_scan_lock:
+            if (
+                self._local_scan_cache is not None
+                and time.monotonic() - self._local_scan_at < self._local_scan_ttl_s
+            ):
+                return
+            try:
+                local = await self._scan_local_backends()
+            except Exception as exc:
+                logger.debug("background provider scan failed: %s", exc)
+                return
+            self._local_scan_cache = local
+            self._local_scan_at = time.monotonic()
+
+    async def refresh_background_state(self, *, include_health: bool = True) -> None:
+        """One pass of the background state loop (every ENGINE_POLL_S).
+
+        Everything here used to run on the request path: peer address
+        selection (blocking probes per peer URL, on the event loop) and
+        stale health probes (inline in selection). Now requests only read
+        what this keeps fresh. Each step is isolated so one slow or failing
+        step does not starve the others.
+        """
+        steps: tuple[tuple[str, Any], ...] = (
+            ("engine state", self.poll_engine_states),
+        )
+        if include_health:
+            steps += (
+                ("peer routes", self._refresh_peer_routes),
+                ("health", self._refresh_stale_health),
+            )
+        for name, step in steps:
+            try:
+                await step()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("background %s refresh failed: %s", name, exc)
+
+    async def _refresh_peer_routes(self) -> None:
+        if self.config.routing.allow_remote:
+            await asyncio.to_thread(self.swarm.refresh_peer_routing_if_stale)
+
+    async def _refresh_stale_health(self) -> None:
+        """Probe rows whose cached health is missing or past its TTL
+        (local, cloud and peer), so selection never has to."""
+        await self.warm_peer_health()
+        await asyncio.to_thread(self.pool.refresh_stale_health)
+
     async def warm_peer_health(self) -> None:
         """Probe peers that have never been probed (or are due) in the
         background, so a heartbeating peer never sits in "unknown" and
@@ -99,6 +150,21 @@ class BackendsMixin:
             return self._local_scan_cache
 
         local = _cached_scan()
+        if (
+            local is None
+            and self._background_state
+            and self._local_scan_cache is not None
+            and not (force_scan or persist_provider_urls)
+        ):
+            # Stale-while-revalidate: once the background state loop runs,
+            # a request never waits on the provider scan (its 1-token
+            # diagnose probes took 10 s+ on the first request after a quiet
+            # period). Serve the last scan; refresh it off the request path,
+            # one refresh at a time. Kept request-driven, not periodic,
+            # because the scan sends inference to the engines.
+            local = self._local_scan_cache
+            if not self._local_scan_lock.locked():
+                self._spawn_background(self._revalidate_local_scan())
         if local is None:
             async with self._local_scan_lock:
                 # Another waiter may have refreshed while we queued.
@@ -111,7 +177,11 @@ class BackendsMixin:
                     self._local_scan_cache = local
                     self._local_scan_at = time.monotonic()
         if self.config.routing.allow_remote:
-            self.swarm.refresh_peer_routing_if_stale()
+            if not self._background_state and self.swarm.peers:
+                # Without the background loop (tests, one-shot CLI paths)
+                # keep the old inline refresh, but never on the event loop:
+                # it is a series of blocking HTTP probes per peer address.
+                await asyncio.to_thread(self.swarm.refresh_peer_routing_if_stale)
             remote = self.swarm.peer_agent_backends()
         else:
             remote = []

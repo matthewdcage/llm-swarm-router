@@ -232,6 +232,8 @@ class SwarmTasksMixin:
             self._spawn_background(self._mdns_fallback_subnet_scan())
         if self.config.swarm.rediscover_interval_s > 0:
             self._spawn_background(self._rediscovery_loop())
+        self._background_state = True
+        self.pool.serve_stale_health = True
         self._spawn_background(self._engine_state_loop())
         self._spawn_background(self._auto_bench_loop())
         self.startup_warnings = warnings
@@ -243,10 +245,14 @@ class SwarmTasksMixin:
         Read-only GETs on this node's own engines (engine_state contract);
         the results ride the next heartbeat as ``model_state``.
         """
+        # First tick: engine state only. At startup every health entry is
+        # either fresh or absent (absent rows are probed on first use), so
+        # the health/peer-route refresh starts one interval later.
+        first = True
         while True:
             try:
-                await self.poll_engine_states()
-                await self.warm_peer_health()
+                await self.refresh_background_state(include_health=not first)
+                first = False
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

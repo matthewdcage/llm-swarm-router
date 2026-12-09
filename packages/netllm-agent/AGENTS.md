@@ -68,6 +68,8 @@ writer), `admin.py`, `metrics.py`, `shard.py`, `request_plan.py`, `candidates.py
 - **Dead backends / unprobed peers**: `AttemptRecorder.failure` passes `connect_error=is_connect_failure(exc)`. `_engine_state_loop` also runs `warm_peer_health()` (merge peer rows, non-forced `pool.refresh_peer_health` in a thread) so a heartbeating peer never sits in `unknown` and selection finds health cached
 - **Served-by headers**: `engine.SERVED_BY` (contextvar) is set each time `_walk_schedule` yields a backend; `routes/inference.py` adds `x-netllm-served-by` (row id) and `x-netllm-node` (machine: own hostname, peer hostname, or cloud provider) via `service.served_by_headers()` — on `StreamingResponse(headers=...)` after `started_stream`'s first chunk, and on non-streamed replies via the injected `Response`
 
+- **Background state loop** (`_engine_state_loop` → `refresh_background_state`, every 5 s; first tick engine state only): engine poll, peer address selection (`swarm.refresh_peer_routing_if_stale` in a thread — **never on the event loop**; it is blocking HTTP per peer URL), then `warm_peer_health` + `pool.refresh_stale_health`. With `_background_state` set, `refresh_local_backends` serves an expired provider scan and revalidates it in the background (single flight; still request-driven because the scan sends 1-token probes), skips inline peer-route refresh, and `/v1/models` skips its force-probe. `/v1/models` entries carry `scope` (`local`/`remote`) and `nodes`
+
 ## Extension contract
 
 - **Owns:** the API **surfaces** — `Surface` and `SURFACE_SPECS`

@@ -154,6 +154,11 @@ class RouterPool:
         self.sticky_hits = 0
         # Backends benched at once because nothing was listening.
         self.connect_cooldowns: dict[str, int] = {}
+        # Set by the agent once its background state loop runs: a stale
+        # (but present) health entry is served as-is and refreshed by the
+        # loop (refresh_stale_health), so selection never blocks on a
+        # probe. Rows with no entry at all are still probed on first use.
+        self.serve_stale_health = False
         self.sticky_yields = 0
 
     def _prune_model_state(self) -> None:
@@ -407,9 +412,30 @@ class RouterPool:
             if not b.enabled:
                 continue
             cached = self._health_cache.get(b.cache_key())
-            if cached is None or now - cached.last_check >= self._freshness_s(cached):
+            if cached is None:
+                return True
+            if self.serve_stale_health:
+                continue
+            if now - cached.last_check >= self._freshness_s(cached):
                 return True
         return False
+
+    def refresh_stale_health(self) -> int:
+        """Probe every enabled row whose entry is missing or stale.
+
+        Blocking (sync probes): the agent runs it in a worker thread from
+        its background loop. Returns the number of rows probed.
+        """
+        now = time.monotonic()
+        probed = 0
+        for b in list(self._backends):
+            if not b.enabled:
+                continue
+            cached = self._health_cache.get(b.cache_key())
+            if cached is None or now - cached.last_check >= self._freshness_s(cached):
+                self.is_healthy(b, force_refresh=True)
+                probed += 1
+        return probed
 
     def _freshness_s(self, entry: _HealthEntry) -> float:
         """Offline entries re-probe sooner than the healthy TTL so a
@@ -425,7 +451,10 @@ class RouterPool:
         if (
             not force_refresh
             and cached is not None
-            and now - cached.last_check < self._freshness_s(cached)
+            and (
+                self.serve_stale_health
+                or now - cached.last_check < self._freshness_s(cached)
+            )
         ):
             return cached.online
         probe_key = backend.resolve_api_key() or None

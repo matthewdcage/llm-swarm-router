@@ -53,6 +53,8 @@ Key modules: `config.py`, `routing_policy.py`, `pool.py`, `model_resolution.py`,
 
 - **Connect-failure cooldown**: `health.is_connect_failure(exc)` walks `__cause__`/`__context__` for `httpx.ConnectError`/`ConnectTimeout`/SDK `APIConnectionError` (not read timeouts). `RouterPool.mark_failure(connect_error=True)` benches a **non-peer** row offline at once (counted in `pool.connect_cooldowns`); the `offline_retry_s` re-probe is the exit. 5xx and peer rows keep the `max_backend_failures` rule
 
+- **`RouterPool.serve_stale_health`** (set by the agent once its background state loop runs): `is_healthy` returns a stale-but-present entry without probing and `any_health_stale` only counts rows with **no** entry, so selection never blocks on a probe. `refresh_stale_health()` (blocking; run in a thread) is the refresher. Default False keeps the old inline behaviour for tests/CLI
+
 ## Extension contract
 
 - **Owns:** `CLOUD_PROVIDERS` (`cloud_providers.py`), `LOCAL_PROVIDERS`

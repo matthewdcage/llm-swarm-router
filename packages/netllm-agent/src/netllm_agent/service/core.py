@@ -115,6 +115,10 @@ class AgentServiceCore:
         self._local_scan_cache: list[Backend] | None = None
         self._local_scan_at = 0.0
         self._local_scan_ttl_s = 10.0
+        # True once start_background() runs the state loop: requests then
+        # serve cached scans/health/peer routes instead of refreshing them
+        # inline (stale-while-revalidate).
+        self._background_state = False
         # Dedupe concurrent scans at TTL expiry (cache stampede guard).
         self._local_scan_lock = asyncio.Lock()
         # Reused upstream clients per (base_url, api_key, forward headers):

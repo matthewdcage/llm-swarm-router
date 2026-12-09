@@ -256,6 +256,17 @@ class StatusMixin:
             payload["omlx_admin_url"] = omlx_admin
         return payload
 
+    def _node_label(self, backend: Any) -> str:
+        """Machine name for a backend row: this host, a peer's hostname, or
+        the cloud provider."""
+        if backend.id.startswith("peer:"):
+            agent_id = backend.agent_id or backend.id.removeprefix("peer:")
+            peer = self.swarm.peers.get(agent_id)
+            return (peer.hostname if peer is not None else "") or agent_id
+        if backend.cloud_provider:
+            return backend.cloud_provider
+        return self.config.agent.hostname
+
     def served_by_headers(self) -> dict[str, str]:
         """``x-netllm-served-by`` (backend row id) and ``x-netllm-node``
         (machine) for the backend this request's attempt walk used last.
@@ -263,13 +274,7 @@ class StatusMixin:
         backend = SERVED_BY.get()
         if backend is None:
             return {}
-        node = self.config.agent.hostname
-        if backend.id.startswith("peer:"):
-            agent_id = backend.agent_id or backend.id.removeprefix("peer:")
-            peer = self.swarm.peers.get(agent_id)
-            node = (peer.hostname if peer is not None else "") or agent_id
-        elif backend.cloud_provider:
-            node = backend.cloud_provider
+        node = self._node_label(backend)
 
         def _ascii(value: str) -> str:
             return value.encode("ascii", "replace").decode()[:128]
@@ -438,12 +443,22 @@ class StatusMixin:
                 if b.enabled and b.local:
                     self.pool.is_healthy(b, force_refresh=True)
 
-        await asyncio.to_thread(_probe_local)
+        if not self._background_state:
+            # With the background state loop running, health is already
+            # fresh; clients poll /v1/models often and must not pay a
+            # force-probe of every provider each time.
+            await asyncio.to_thread(_probe_local)
         seen: dict[str, dict[str, Any]] = {}
+        nodes: dict[str, set[str]] = {}
+        local_ids: set[str] = set()
         for b in self.pool.backends:
             if not b.enabled:
                 continue
+            node = self._node_label(b)
             for mid in b.health.models:
+                nodes.setdefault(mid, set()).add(node)
+                if b.local and not b.cloud_provider:
+                    local_ids.add(mid)
                 if mid not in seen:
                     seen[mid] = {
                         "id": mid,
@@ -451,6 +466,12 @@ class StatusMixin:
                         "owned_by": b.provider,
                         "capability": model_capability(mid),
                     }
+        # The catalog is mesh-wide; say where each model actually lives so
+        # neither a person nor a client mistakes a relayed model for one
+        # this machine serves ("local" = on this node's own engines).
+        for mid, entry in seen.items():
+            entry["scope"] = "local" if mid in local_ids else "remote"
+            entry["nodes"] = sorted(nodes.get(mid, ()))
         # Surface canonical alias names whose provider-specific IDs exist.
         for canonical, alias_ids in self.config.routing.model_aliases.items():
             if canonical in seen:
