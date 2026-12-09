@@ -333,7 +333,13 @@ def parse_strata_state(health: Any = None, models: Any = None) -> list[ModelStat
         for item in _items(models, "data"):
             if not isinstance(item, dict) or not item.get("id"):
                 continue
-            state_raw = str(item.get("state") or "").lower()
+            # Older Strata: flat ``state``; 0.2.x: ``status: {"value": ...}``
+            # (same rule as strata.parse_strata_models_payload).
+            raw = item.get("state")
+            if raw is None:
+                status = item.get("status")
+                raw = status.get("value") if isinstance(status, dict) else status
+            state_raw = str(raw or "").lower()
             loaded: bool | None = engine_loaded
             if state_raw == "unloaded":
                 loaded = False

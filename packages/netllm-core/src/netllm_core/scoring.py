@@ -34,6 +34,7 @@ plan; it needs model parameter counts, which item 4's identity work adds.)
 from __future__ import annotations
 
 import json
+import math
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ __all__ = [
     "DECODE_PRIOR_TPS",
     "ETA_STRATEGIES",
     "PREFILL_PRIOR_TPS",
+    "STICKY_LOAD_FACTOR",
     "STICKY_RATIO",
     "STICKY_SLACK_S",
     "ScoreCandidate",
@@ -56,7 +58,9 @@ __all__ = [
     "filter_fit",
     "remote_bias_s",
     "resolve_speeds",
+    "candidate_load",
     "score_candidates",
+    "sticky_eligible",
 ]
 
 PREFILL_PRIOR_TPS = 300.0
@@ -70,6 +74,8 @@ SUBSTITUTE_PENALTY_S = 30.0
 # eta_sticky <= eta_best × STICKY_RATIO + STICKY_SLACK_S.
 STICKY_RATIO = 1.5
 STICKY_SLACK_S = 2.0
+# Bounded-load cap on the sticky node: at most ceil(c × fair share) slots.
+STICKY_LOAD_FACTOR = 1.25
 # Above this prompt size the long-prompt benchmark rate is the better guide
 # (prefill throughput is not linear in length).
 LONG_PROMPT_THRESHOLD = 1024
@@ -272,6 +278,34 @@ def _parallel(backend: Backend) -> int:
     return _PARALLEL_PRIOR.get(backend.provider, 1)
 
 
+def candidate_load(cand: ScoreCandidate) -> float:
+    """Work ahead of a new request, in parallel slots (engine queue when
+    known, else the router's own in-flight count)."""
+    state = _best_state(cand)
+    engine_queue = state.queue_depth if state is not None else None
+    ahead = max(engine_queue or 0, cand.backend.in_flight)
+    return ahead / _parallel(cand.backend)
+
+
+def sticky_eligible(cand: ScoreCandidate, candidates: Sequence[ScoreCandidate]) -> bool:
+    """May this candidate keep a conversation's affinity right now?
+
+    Not when its cache is gone (model unloaded, node offline), and not when
+    taking one more request would push it past ``STICKY_LOAD_FACTOR`` × its
+    fair share — bounded-load consistent hashing: affinity must never fold
+    one machine while others sit idle.
+    """
+    if cand.backend.health.status == "offline":
+        return False
+    state = _best_state(cand)
+    if state is not None and state.loaded is False:
+        return False
+    total = sum(candidate_load(c) for c in candidates) + 1.0
+    bound = math.ceil(STICKY_LOAD_FACTOR * total / max(1, len(candidates)))
+    after = candidate_load(cand) + 1.0 / _parallel(cand.backend)
+    return after <= max(1, bound)
+
+
 def score_candidates(
     candidates: Sequence[ScoreCandidate],
     estimate: RequestEstimate,
@@ -304,15 +338,19 @@ def score_candidates(
             source += "+median" if (median_prefill or median_decode) else "+prior"
         prompt = estimate.prompt_tokens
         if sticky_id is not None and cand.backend.id == sticky_id:
+            # Affinity is a bonus inside the score, not a pin: only this
+            # request's own prefill shrinks.
             prompt = max(0, prompt - estimate.cached_prefix_tokens)
         prefill_s = prompt / prefill_tps
         decode_s = out_tokens / decode_tps
-        service_s = prefill_s + decode_s
+        # Requests queued ahead do not share this conversation's cache, so
+        # each one is costed at a full prefill — otherwise a big cached
+        # discount would make a deep queue look cheap and pile work on the
+        # sticky machine.
+        full_service_s = estimate.prompt_tokens / prefill_tps + decode_s
 
+        queue_s = candidate_load(cand) * full_service_s
         state = _best_state(cand)
-        engine_queue = state.queue_depth if state is not None else None
-        ahead = max(engine_queue or 0, cand.backend.in_flight)
-        queue_s = (ahead / _parallel(cand.backend)) * service_s
 
         cold_s = 0.0
         if state is not None and state.loaded is False:

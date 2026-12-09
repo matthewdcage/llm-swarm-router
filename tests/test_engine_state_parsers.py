@@ -204,3 +204,23 @@ async def test_service_poll_writes_store() -> None:
     assert answered == 1 and calls == ["omlx"], "peers are never polled"
     row = service.pool.model_state.get("omlx", "q")
     assert row is not None and row.loaded is True
+
+
+def test_strata_02_status_value_shape() -> None:
+    from netllm_discovery.engine_state import parse_strata_state
+
+    rows = parse_strata_state(
+        {"loaded": True},
+        {
+            "data": [
+                {"id": "a", "status": {"value": "unloaded"}},
+                {"id": "b", "status": {"value": "loaded"}},
+                {"id": "c", "status": "unloaded"},
+            ]
+        },
+    )
+    assert [(r.model, r.loaded) for r in rows] == [
+        ("a", False),
+        ("b", True),
+        ("c", False),
+    ]

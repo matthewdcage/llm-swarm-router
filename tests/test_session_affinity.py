@@ -249,3 +249,82 @@ def test_status_reports_sticky_counters() -> None:
     svc.pool.sticky_hits = 3
     stats = svc.status_payload()["scoring_stats"]
     assert stats == {"eta_decisions": 0, "sticky_hits": 3, "sticky_yields": 0}
+
+
+# ----------------------------------------------- load-bounded affinity
+
+
+def _keys_owned_by(owner: str, ids: list[str], n: int) -> list[str]:
+    out, i = [], 0
+    while len(out) < n:
+        k = f"conv-{i}"
+        if _sticky_for(k, ids) == owner:
+            out.append(k)
+        i += 1
+    return out
+
+
+def test_affinity_never_folds_one_machine() -> None:
+    """Six concurrent long conversations that all hash to the same Mac must
+    not all land on it: the sticky node is capped at ceil(1.25 × fair share)."""
+    a, b = _b("a"), _b("b")
+    pool = _pool(a, b)
+    for key in _keys_owned_by("a", ["a", "b"], 6):
+        est = RequestEstimate(
+            prompt_tokens=45000, cached_prefix_tokens=44800, session_key=key
+        )
+        pool.acquire(pool.select_backend(M, "least_load", estimate=est))
+    assert a.in_flight <= 4 and b.in_flight >= 2, (a.in_flight, b.in_flight)
+    assert pool.sticky_yields >= 1
+
+
+def test_distinct_conversations_spread() -> None:
+    pool = _pool(_b("a"), _b("b"), _b("c"))
+    seen = set()
+    for i in range(30):
+        est = RequestEstimate(prompt_tokens=200, session_key=f"subagent-{i}")
+        seen.add(pool.select_backend(M, "least_load", estimate=est).id)
+    assert seen == {"a", "b", "c"}
+
+
+def test_long_conversation_holds_cache_through_a_short_queue() -> None:
+    """The live failure: 45k-token turns bounced between two Macs and
+    re-read the whole prompt each time. One request ahead on the sticky Mac
+    costs far less than a 45k re-prefill on the idle one."""
+    pool = _pool(_b("mini"), _b("mbp"))
+    key = "pi-session"
+    sticky = _sticky_for(key, ["mini", "mbp"])
+    pool.backend_by_id(sticky).in_flight = 1
+    turn = RequestEstimate(
+        prompt_tokens=45000, cached_prefix_tokens=44000, max_tokens=512, session_key=key
+    )
+    assert pool.select_backend(M, "local_spillover", estimate=turn).id == sticky
+
+
+def test_no_affinity_when_cache_is_gone() -> None:
+    pool = _pool(_b("a"), _b("b"))
+    key = "conv-cold"
+    sticky = _sticky_for(key, ["a", "b"])
+    other = "b" if sticky == "a" else "a"
+    est = RequestEstimate(
+        prompt_tokens=30000, cached_prefix_tokens=29000, session_key=key
+    )
+    pool.model_state.upsert(ModelState(backend_id=sticky, model=M, loaded=False))
+    assert pool.select_backend(M, "least_load", estimate=est).id == other
+
+    # Offline: candidacy normally drops the row first; the affinity rule
+    # refuses it too (the mocked probe here would flip it back online).
+    from netllm_core.scoring import sticky_eligible
+
+    down = ScoreCandidate(backend=_b("down"))
+    down.backend.health.status = "offline"
+    assert not sticky_eligible(down, [down, ScoreCandidate(backend=_b("up"))])
+
+
+def test_queue_ahead_is_costed_at_full_prefill() -> None:
+    est = RequestEstimate(
+        prompt_tokens=30000, cached_prefix_tokens=29900, session_key="s"
+    )
+    busy = ScoreCandidate(backend=_b("a", in_flight=2))
+    [s] = score_candidates([busy], est, sticky_id="a")
+    assert s.parts["queue"] > 2 * 30000 / 300 * 0.99, "others' work isn't cached"

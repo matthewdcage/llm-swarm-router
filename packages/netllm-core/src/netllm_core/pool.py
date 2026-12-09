@@ -40,6 +40,7 @@ from netllm_core.scoring import (
     ScoreCandidate,
     filter_fit,
     score_candidates,
+    sticky_eligible,
 )
 
 logger = logging.getLogger(__name__)
@@ -960,9 +961,14 @@ class RouterPool:
             # hard filters: membership changes only remap the keys whose
             # top-scoring node came or went.
             key = estimate.session_key
-            sticky_id = max(
-                inputs, key=lambda c: _hrw_score(key, c.backend.id)
-            ).backend.id
+            owner = max(inputs, key=lambda c: _hrw_score(key, c.backend.id))
+            if sticky_eligible(owner, inputs):
+                sticky_id = owner.backend.id
+            else:
+                # Over its load bound, offline or cold: no affinity this
+                # turn (plain ETA decides). The key keeps hashing to the
+                # same owner, so affinity resumes once it has headroom.
+                self.sticky_yields += 1
         scored = score_candidates(
             inputs, estimate, strategy=strategy, sticky_id=sticky_id
         )
