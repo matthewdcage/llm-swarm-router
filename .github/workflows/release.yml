@@ -48,7 +48,7 @@ jobs:
 
   build-macos:
     needs: resolve-version
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       NETLLM_VERSION: ${{ needs.resolve-version.outputs.netllm_version }}
     steps:

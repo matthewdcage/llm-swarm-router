@@ -83,7 +83,7 @@ On macOS, that runs lint + test + `swift build -c release` for the menubar app. 
 
 `lint` (~1s), `test` (~20s), and `packaging` (deb/rpm on Linux, zip on Windows) can run separately: `./scripts/ci.sh lint`, `./scripts/ci.sh test`, or `./scripts/ci.sh packaging`.
 
-**macOS menubar changes:** also read [docs/ci-and-release.md](docs/ci-and-release.md) — CI uses `macos-14` / Swift 5.10; Tahoe-only APIs must be SDK-gated.
+**macOS menubar changes:** also read [docs/ci-and-release.md](docs/ci-and-release.md) — CI uses `macos-15` (macOS 15 SDK, Swift 5 language mode); Tahoe-only APIs must be SDK-gated.
 
 Full CI (lint → test + packaging-smoke + menubar-lifecycle on macOS): see [docs/ci-and-release.md](docs/ci-and-release.md).
 
