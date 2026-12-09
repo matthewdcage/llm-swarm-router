@@ -22,7 +22,7 @@ Swift menubar application that supervises the netllm Python agent, exposes setti
 
 ## Local Contracts
 
-- `Package.swift`: swift-tools **5.9** (CI runs Swift 5.10 on macos-14)
+- `Package.swift`: swift-tools **5.9** (CI: `macos-15` runner, Swift 6 compiler in Swift 5 mode, macOS 15 SDK)
 - SwiftUI views: `@MainActor`; gate Tahoe `glassEffect` behind `LIQUID_GLASS_SDK` in `build.sh`
 - In-app update must stop agent and free `:11400` — no manual **Stop** required first
 - Repo checkout does not update `/Applications/llm-swarm-router.app`; user upgrade: menubar **Updates** or bundled `macos-app-install.sh` (embedded under `Contents/Resources/Scripts/`); `scripts/upgrade-mac-app.sh` is repo-maintainer wrapper only
