@@ -30,7 +30,7 @@ def test_probe_merge_never_wipes_passive_speeds() -> None:
         latency_s=2.0,
         ttft_s=0.5,
         prompt_tokens=400,
-        completion_tokens=60,
+        completion_tokens=90,
     )
     before = store.get("omlx", "qwen")
     assert before is not None and before.decode_tps and before.prefill_tps
