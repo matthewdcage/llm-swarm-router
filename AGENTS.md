@@ -147,7 +147,7 @@ Build: `apps/netllm-mac/Scripts/build.sh release` (requires `venvstacks` + `uv s
 
 **CI / release:** [docs/ci-and-release.md](docs/ci-and-release.md) — PR jobs, macOS Swift constraints, release tag workflow.
 
-macOS menubar PRs must pass `menubar-lifecycle` on GitHub (`macos-14`, Swift 5.10): keep `Package.swift` at **swift-tools 5.9**, mark menubar SwiftUI views `@MainActor`, gate Tahoe `glassEffect` behind `LIQUID_GLASS_SDK` in `build.sh`. Run `scripts/verify-before-pr.sh` before push.
+macOS menubar PRs must pass `menubar-lifecycle` on GitHub (`macos-15`, Swift 6 compiler in Swift 5 mode, macOS 15 SDK): keep `Package.swift` at **swift-tools 5.9**, mark menubar SwiftUI views `@MainActor`, gate Tahoe `glassEffect` behind `LIQUID_GLASS_SDK` in `build.sh`. Run `scripts/verify-before-pr.sh` before push.
 
 ## SDK maintenance
 

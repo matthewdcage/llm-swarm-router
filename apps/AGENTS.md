@@ -19,7 +19,7 @@ Parent rail: [../AGENTS.md](../AGENTS.md). Release builds: [../packaging/AGENTS.
 ## Work Guidance
 
 - Platform-specific install/update logic stays in app + packaging scripts, not duplicated in Python agent
-- macOS PRs touching this tree trigger `menubar-lifecycle` CI on `macos-14`
+- macOS PRs touching this tree trigger `menubar-lifecycle` CI on `macos-15`
 
 ## Verification
 

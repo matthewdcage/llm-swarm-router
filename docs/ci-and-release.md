@@ -10,7 +10,7 @@ Canonical checklist for contributors and coding agents. Mirrors what GitHub Acti
 | test | `ubuntu-latest`, `windows-latest` | `./scripts/ci.sh test` |
 | packaging-smoke | Ubuntu + Windows | `./scripts/ci.sh packaging` |
 | sdk | `ubuntu-latest` | `./scripts/ci.sh sdk` |
-| menubar-lifecycle | `macos-14` | `apps/netllm-mac/Scripts/build.sh release` then `scripts/test-menubar-e2e.sh` + `scripts/test-menubar-lifecycle.sh` |
+| menubar-lifecycle | `macos-15` | `apps/netllm-mac/Scripts/build.sh release` then `scripts/test-menubar-e2e.sh` + `scripts/test-menubar-lifecycle.sh` |
 
 **Before push:** from repo root:
 
@@ -25,13 +25,15 @@ Rebase on `origin/main` before opening a PR; branch protection requires an up-to
 
 ## macOS menubar build constraints (lessons from v0.3.0.0)
 
-CI uses **`macos-14`** with **Swift 5.10** and the **macOS 15 SDK**. Local Xcode 16+ / Swift 6 builds can hide failures until CI.
+CI uses **`macos-15`** (arm64; Xcode 16 Swift 6 compiler, **macOS 15 SDK**) building the package in **Swift 5 language mode**. The job logs `swift --version` and the SDK version first. Local Xcode 26 / macOS 26 SDK builds compile code CI never sees (`LIQUID_GLASS_SDK`), so they can hide failures until CI.
+
+**Runner history:** since about 2026-11-10 GitHub rejects `macos-14` (jobs fail before starting with "The configuration 'macos-14-arm64-us-default' is not supported" and show as *cancelled*). `menubar-lifecycle`, `release.yml` `build-macos` and `release-mac.yml` moved to `macos-15` for v0.5.3.0; first green run on that label: CI run 48204440387 (PR #153). Do not jump to `macos-26` without checking the Liquid Glass row below: a macOS 26 SDK turns `LIQUID_GLASS_SDK` on, so CI would stop compiling the fallback path most users run.
 
 | Rule | Why |
 |------|-----|
-| `apps/netllm-mac/Package.swift` → `swift-tools-version: 5.9` | Swift 6 tools fail on `macos-14` runners |
-| `platforms: [.macOS(.v14)]` unless runners bump to `macos-15`+ | `macOS(.v15)` needs PackageDescription 6.0 |
-| Menubar SwiftUI views that call `MenubarAppModel` → `@MainActor` on the view; `@MainActor` on action closures passed to helpers | Swift 5.10 strict concurrency in release builds |
+| `apps/netllm-mac/Package.swift` → `swift-tools-version: 5.9` | Keeps Swift 5 language mode on the Swift 6 compiler (tools 6.0 switches to Swift 6 mode, where today's concurrency warnings become errors); still builds on older local toolchains |
+| `platforms: [.macOS(.v14)]` (matches `LSMinimumSystemVersion` 14.0 in `build.sh`) | `macOS(.v15)` needs PackageDescription 6.0 and would drop macOS 14 users; the runner moving to `macos-15` does not require it |
+| Menubar SwiftUI views that call `MenubarAppModel` → `@MainActor` on the view; `@MainActor` on action closures passed to helpers | Strict concurrency checks in release builds (Swift 5 mode warns where Swift 6 mode would fail) |
 | Liquid Glass `glassEffect` → `#if LIQUID_GLASS_SDK` only | API exists in **macOS 26 SDK**; CI SDK has no symbol. `build.sh` sets `-DLIQUID_GLASS_SDK` when `xcrun --sdk macosx --show-sdk-version` major ≥ 26 |
 | `build.sh` + `set -u`: branch on `${#SWIFT_FLAGS[@]}` before expanding empty arrays | Empty `"${SWIFT_FLAGS[@]}"` aborts under `set -u` on bash 3.2 |
 
