@@ -20,7 +20,7 @@ Build scripts and artifacts for macOS (venvstacks layers + DMG), Linux (deb/rpm)
 
 | Script | Role |
 |--------|------|
-| `macos-app-install.sh` | User DMG upgrade/install (bundled in `.app`) |
+| `macos-app-install.sh` | User DMG upgrade/install (bundled in `.app`). Copies to a sibling `*.installing-<pid>.app` and swaps only after `ditto` succeeds. The running app's bundled copy is what an in-app update executes, so a fix here reaches users one release later |
 | `mount-dmg.sh` | Mount release DMG; co-located with installer |
 | `create-dmg.sh` | Stage → `dist/llm-swarm-router.dmg` |
 | `codesign-mac-app.sh` | Developer ID + entitlements on Stage `.app` |

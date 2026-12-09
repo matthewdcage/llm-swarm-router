@@ -59,6 +59,14 @@ final class UpdateController {
         "netllm/\(currentVersion)"
     }
 
+    /// Same ordering as the agent (`compare_versions`), pinned by
+    /// tests/contract/version-ordering.json. `String.compare(.numeric)` treated
+    /// `0.5.3` vs `0.5.3.0` as different releases and has no notion of
+    /// prerelease labels.
+    private func isNewer(_ release: GitHubRelease) -> Bool {
+        VersionOrdering.compare(currentVersion, release.version) < 0
+    }
+
     func configure(server: ServerProcess) {
         self.server = server
     }
@@ -83,8 +91,7 @@ final class UpdateController {
         } else {
             release = await checker.latestRelease(userAgent: userAgent)
         }
-        guard let release,
-              VersionOrdering.compare(currentVersion, release.version) < 0 else {
+        guard let release, isNewer(release) else {
             return
         }
         let destination = cachedDMGURL(for: release)
@@ -127,21 +134,24 @@ final class UpdateController {
               release.assetSize <= 0 || size == release.assetSize else {
             return false
         }
-        if let shaURL = release.sha256URL {
-            do {
-                let expected = try await fetchExpectedSHA256(from: shaURL)
-                let verified = await Task.detached(priority: .utility) {
-                    Self.verifySHA256(file: destination, expectedHex: expected)
-                }.value
-                if !verified {
-                    UpdateLogger.log("cached DMG failed SHA256 check for v\(release.version)")
-                    try? FileManager.default.removeItem(at: destination)
-                    return false
-                }
-            } catch {
-                UpdateLogger.log("cached DMG SHA256 fetch failed: \(error.localizedDescription)")
+        // Nothing is adopted for install without a checksum match.
+        guard let shaURL = release.sha256URL else {
+            UpdateLogger.log("cached DMG ignored: v\(release.version) publishes no SHA256 sidecar")
+            return false
+        }
+        do {
+            let expected = try await fetchExpectedSHA256(from: shaURL)
+            let verified = await Task.detached(priority: .utility) {
+                Self.verifySHA256(file: destination, expectedHex: expected)
+            }.value
+            if !verified {
+                UpdateLogger.log("cached DMG failed SHA256 check for v\(release.version)")
+                try? FileManager.default.removeItem(at: destination)
                 return false
             }
+        } catch {
+            UpdateLogger.log("cached DMG SHA256 fetch failed: \(error.localizedDescription)")
+            return false
         }
         cancelActiveDownload()
         setState(.readyToInstall(localDMG: destination, release: release))
@@ -229,10 +239,7 @@ final class UpdateController {
             }
             return
         }
-        // VersionOrdering, not String.compare(.numeric): the numeric compare
-        // reads 0.5.0rc1 as newer than 0.5.0 and disagrees with the agent's
-        // update check (tests/contract/version-ordering.json pins both).
-        if VersionOrdering.compare(currentVersion, release.version) >= 0 {
+        if !isNewer(release) {
             if let preservedReady {
                 setState(.readyToInstall(localDMG: preservedReady.0, release: preservedReady.1))
             } else {
@@ -267,7 +274,12 @@ final class UpdateController {
 
     private func performDownload(release: GitHubRelease) async {
         guard !Task.isCancelled else { return }
-        guard release.hasDMGAsset else {
+        // No sidecar means no way to verify the DMG, so it is never installed
+        // in-app: hand the user the release page instead.
+        guard release.hasDMGAsset, release.sha256URL != nil else {
+            if release.hasDMGAsset {
+                UpdateLogger.log("v\(release.version) has no SHA256 sidecar — opening release page instead")
+            }
             openDownloadInBrowser(for: release)
             return
         }
@@ -305,9 +317,12 @@ final class UpdateController {
                 group.cancelAll()
                 return result
             }
+            // Registered before the cancellation check so a download that
+            // finished just as it was cancelled does not leave a staged DMG.
+            // A no-op once the file has been moved into the cache.
+            defer { try? FileManager.default.removeItem(at: tmp) }
             guard !Task.isCancelled else { return }
             activeDownloader = nil
-            defer { try? FileManager.default.removeItem(at: tmp) }
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 throw UpdateError.downloadFailed("HTTP \(http.statusCode)")
             }
@@ -317,17 +332,19 @@ final class UpdateController {
                     throw UpdateError.downloadFailed("Size mismatch (expected \(release.assetSize), got \(size))")
                 }
             }
-            try FileManager.default.moveItem(at: tmp, to: destination)
-            if let shaURL = release.sha256URL {
-                let expected = try await fetchExpectedSHA256(from: shaURL)
-                let verified = await Task.detached(priority: .utility) {
-                    Self.verifySHA256(file: destination, expectedHex: expected)
-                }.value
-                if !verified {
-                    try? FileManager.default.removeItem(at: destination)
-                    throw UpdateError.verificationFailed("SHA256 mismatch")
-                }
+            // Verify the staged file *before* it enters the cache: the cache is
+            // what install reads, so an unverified DMG never lands there.
+            guard let shaURL = release.sha256URL else {
+                throw UpdateError.verificationFailed("No SHA256 checksum published")
             }
+            let expected = try await fetchExpectedSHA256(from: shaURL)
+            let verified = await Task.detached(priority: .utility) {
+                Self.verifySHA256(file: tmp, expectedHex: expected)
+            }.value
+            if !verified {
+                throw UpdateError.verificationFailed("SHA256 mismatch — download discarded")
+            }
+            try FileManager.default.moveItem(at: tmp, to: destination)
             activeDownloadRelease = nil
             UpdateLogger.log("download complete v\(release.version) at \(destination.path)")
             setState(.readyToInstall(localDMG: destination, release: release))
@@ -575,8 +592,21 @@ final class UpdateController {
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw UpdateError.verificationFailed("Unable to fetch checksum")
         }
-        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.split(separator: " ").first.map(String.init)?.lowercased() ?? text.lowercased()
+        let text = String(decoding: data, as: UTF8.self)
+        guard let digest = Self.parseSHA256Sidecar(text) else {
+            throw UpdateError.verificationFailed("Checksum file is not a SHA256 digest")
+        }
+        return digest
+    }
+
+    /// First whitespace-separated field of a `<hex>  <name>` sidecar, only if it
+    /// is a 64-character hex digest (tabs, CRLF and a trailing name all accepted;
+    /// an HTML error page is not).
+    nonisolated static func parseSHA256Sidecar(_ text: String) -> String? {
+        guard let first = text.split(whereSeparator: { $0.isWhitespace }).first else { return nil }
+        let digest = first.lowercased()
+        guard digest.count == 64, digest.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return digest
     }
 
 }

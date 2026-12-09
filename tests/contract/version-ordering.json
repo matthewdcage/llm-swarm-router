@@ -158,6 +158,30 @@
       "right": "0.5.0rc1",
       "expect": 0,
       "why": "preview, pre, c and rc are one tier -- PEP 440 normalises all four to rc, and this comparator agrees. Pinned because the corpus exercised only the short forms, so an accidental re-rank of the long ones stayed green"
+    },
+    {
+      "left": "0.5.2.0",
+      "right": "0.5.3.0",
+      "expect": -1,
+      "why": "the in-app update this release depends on: an installed 4-part 0.5.2.0 must see 0.5.3.0 as newer (macOS UpdateController and the agent's /update/check both use this comparator)"
+    },
+    {
+      "left": "0.5.3.0",
+      "right": "v0.5.3.0",
+      "expect": 0,
+      "why": "an install already on the published tag is up to date, not offered itself again"
+    },
+    {
+      "left": "0.5.3",
+      "right": "0.5.3.0",
+      "expect": 0,
+      "why": "a trailing .0 build component is the same release; String.compare(.numeric) called these different, which is why the macOS updater moved onto this comparator"
+    },
+    {
+      "left": "0.5.9.0",
+      "right": "0.5.10.0",
+      "expect": -1,
+      "why": "a two-digit component in the 4-part scheme still compares numerically"
     }
   ]
 }

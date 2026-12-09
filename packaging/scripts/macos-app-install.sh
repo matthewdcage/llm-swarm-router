@@ -338,13 +338,21 @@ if [[ -d "$LEGACY_INSTALL" && "$INSTALL_PATH" != "$LEGACY_INSTALL" ]]; then
   log_line "Removing legacy /Applications install ($LEGACY_APP_NAME)"
   rm -rf "$LEGACY_INSTALL"
 fi
+# Copy to a sibling staging path first and swap only once the copy succeeded.
+# Deleting the installed app before `ditto` meant a failed copy (disk full, a
+# DMG that unmounted mid-copy) left the user with no app at all.
+STAGED_INSTALL="${INSTALL_PATH%.app}.installing-$$.app"
+rm -rf "$STAGED_INSTALL"
+log_line "Copying app to $STAGED_INSTALL"
+if ! ditto "$SOURCE_APP" "$STAGED_INSTALL"; then
+  rm -rf "$STAGED_INSTALL"
+  install_fail "Copy of the new app failed; $INSTALL_PATH was left unchanged"
+fi
 if [[ -d "$INSTALL_PATH" ]]; then
   log_line "Replacing $INSTALL_PATH"
   rm -rf "$INSTALL_PATH"
 fi
-
-log_line "Copying app to $INSTALL_PATH"
-ditto "$SOURCE_APP" "$INSTALL_PATH"
+mv "$STAGED_INSTALL" "$INSTALL_PATH" || install_fail "Could not move $STAGED_INSTALL into place"
 xattr -dr com.apple.quarantine "$INSTALL_PATH" 2>/dev/null || true
 
 verify_bundle_contents "$INSTALL_PATH"
