@@ -83,9 +83,11 @@ jobs:
 
   menubar-lifecycle:
     needs: lint
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Show Swift toolchain and SDK
+        run: swift --version && xcrun --sdk macosx --show-sdk-version
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true

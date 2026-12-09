@@ -22,7 +22,7 @@ Swift menubar application that supervises the netllm Python agent, exposes setti
 
 ## Local Contracts
 
-- `Package.swift`: swift-tools **5.9** (CI runs Swift 5.10 on macos-14)
+- `Package.swift`: swift-tools **5.9** (CI: `macos-15` runner, Swift 6 compiler in Swift 5 mode, macOS 15 SDK)
 - SwiftUI views: `@MainActor`; gate Tahoe `glassEffect` behind `LIQUID_GLASS_SDK` in `build.sh`
 - In-app update must stop agent and free `:11400` — no manual **Stop** required first
 - **Updater verification is mandatory:** `UpdateController` compares versions with `VersionOrdering` (never `String.compare(.numeric)`). It downloads only when the release has `llm-swarm-router.dmg.sha256` (otherwise it opens the release page), and it verifies the staged file **before** moving it into the cache. A cached DMG is adopted only after a checksum match. Replacing the release DMG (for example with a locally notarized build) means replacing its `.sha256` sidecar too, or every in-app update fails closed. Tests: `Tests/NetllmMacTests/UpdateSidecarTests.swift`
