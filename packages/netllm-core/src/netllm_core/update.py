@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import platform
 import re
 import shutil
 import sys
@@ -18,6 +19,7 @@ from netllm_core.install_detect import (
     can_applications_auto_install,
     get_install_method,
     get_upgrade_channel,
+    is_editable_install,
 )
 from netllm_core.sdk_versions import sdk_versions_payload
 from netllm_core.version import get_version
@@ -26,6 +28,7 @@ GITHUB_REPO = "matthewdcage/llm-swarm-router"
 GITHUB_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 USER_AGENT = f"netllm/{get_version()}"
 
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _RELEASE_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": None}
 _CACHE_TTL_SECONDS = 900
 
@@ -226,7 +229,10 @@ def _parse_release(data: dict[str, Any]) -> GitHubReleaseInfo | None:
         url = str(raw.get("browser_download_url") or "")
         if not name or not url:
             continue
-        size = int(raw.get("size") or 0)
+        try:
+            size = int(raw.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
         assets.append(ReleaseAsset(name=name, size=size, download_url=url))
     return GitHubReleaseInfo(
         version=version,
@@ -236,11 +242,40 @@ def _parse_release(data: dict[str, Any]) -> GitHubReleaseInfo | None:
     )
 
 
-async def fetch_latest_release(
-    client: httpx.AsyncClient | None = None,
+_UNREADABLE_RELEASE = "GitHub returned an unreadable release response"
+
+
+class ReleaseCheckError(Exception):
+    """The release feed could not be read; `str(err)` is user-facing text."""
+
+
+def _http_failure_message(response: httpx.Response) -> str:
+    """Turn a non-200 from the GitHub API into a sentence a user can act on.
+
+    Unauthenticated callers get 60 requests an hour per IP, and a whole LAN of
+    agents behind one NAT shares that budget. GitHub answers an exhausted
+    budget with 403 (or 429) and `x-ratelimit-remaining: 0`; reporting that as
+    a bare "unable to fetch" sent people debugging their network.
+    """
+    status = response.status_code
+    remaining = response.headers.get("x-ratelimit-remaining")
+    if status in (403, 429) and (remaining == "0" or status == 429):
+        reset = response.headers.get("x-ratelimit-reset")
+        when = ""
+        if reset and reset.isdigit():
+            minutes = max(0, int(reset) - int(time.time())) // 60 + 1
+            when = f" — try again in about {minutes} min"
+        return f"GitHub API rate limit reached{when}"
+    if status == 404:
+        return "No published release found on GitHub"
+    return f"GitHub release check failed (HTTP {status})"
+
+
+async def _fetch_latest_release_or_raise(
+    client: httpx.AsyncClient,
     *,
-    force: bool = False,
-) -> GitHubReleaseInfo | None:
+    force: bool,
+) -> GitHubReleaseInfo:
     now = time.time()
     if (
         not force
@@ -248,11 +283,6 @@ async def fetch_latest_release(
         and now < float(_RELEASE_CACHE["expires_at"])
     ):
         return _RELEASE_CACHE["payload"]
-
-    owns_client = client is None
-    if client is None:
-        client = httpx.AsyncClient(timeout=20.0)
-
     try:
         response = await client.get(
             GITHUB_LATEST_URL,
@@ -261,14 +291,49 @@ async def fetch_latest_release(
                 "User-Agent": USER_AGENT,
             },
         )
-        if response.status_code != 200:
-            return None
-        release = _parse_release(response.json())
-        if release is None or release.prerelease:
-            return None
-        _RELEASE_CACHE["payload"] = release
-        _RELEASE_CACHE["expires_at"] = now + _CACHE_TTL_SECONDS
-        return release
+    except httpx.HTTPError as exc:
+        # Offline laptop, DNS failure, captive portal, timeout. This used to
+        # escape as an exception and 500 the /update/check route, which the
+        # dashboard rendered as "Status unknown" with no reason at all.
+        raise ReleaseCheckError(
+            f"Could not reach GitHub to check for updates ({type(exc).__name__})"
+        ) from exc
+    if response.status_code != 200:
+        raise ReleaseCheckError(_http_failure_message(response))
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise ReleaseCheckError(_UNREADABLE_RELEASE) from exc
+    release = _parse_release(data) if isinstance(data, dict) else None
+    if release is None:
+        raise ReleaseCheckError(_UNREADABLE_RELEASE)
+    if release.prerelease:
+        # /releases/latest never returns a prerelease today; this is the
+        # belt-and-braces half. There is no opt-in: prereleases are never
+        # offered as updates.
+        raise ReleaseCheckError("Latest GitHub release is a prerelease; ignoring it")
+    _RELEASE_CACHE["payload"] = release
+    _RELEASE_CACHE["expires_at"] = now + _CACHE_TTL_SECONDS
+    return release
+
+
+async def fetch_latest_release(
+    client: httpx.AsyncClient | None = None,
+    *,
+    force: bool = False,
+) -> GitHubReleaseInfo | None:
+    """The latest stable release, or None when it cannot be determined.
+
+    Never raises for network or API failures; `build_update_check_payload`
+    uses the raising variant so it can say *why*.
+    """
+    owns_client = client is None
+    if client is None:
+        client = httpx.AsyncClient(timeout=20.0)
+    try:
+        return await _fetch_latest_release_or_raise(client, force=force)
+    except ReleaseCheckError:
+        return None
     finally:
         if owns_client:
             await client.aclose()
@@ -290,13 +355,18 @@ def _asset_by_glob(
     return None
 
 
-def _linux_package_format() -> Literal["deb", "rpm"]:
-    """Which package format this machine installs: dpkg wins, then rpm.
+# Architectures the release workflow builds Linux packages for. Packaging is
+# x86_64-only today (packaging/linux/build-{deb,rpm}.sh run on ubuntu-latest).
+_LINUX_PACKAGE_ARCHES = frozenset({"x86_64", "amd64"})
 
-    The check used to prefer the .deb unconditionally, so a Fedora or RHEL
-    machine was handed a .deb with an `apt install` hint it cannot run. dpkg
-    is checked first because Debian-family systems sometimes carry `rpm` as a
-    tool, while RPM-family systems essentially never carry dpkg.
+
+def _linux_package_format() -> Literal["deb", "rpm"]:
+    """'deb' or 'rpm' — which package this host's package manager installs.
+
+    The selector used to return the .deb whenever one was attached (always),
+    so a Fedora/RHEL host running the rpm was offered a .deb plus
+    `sudo apt install`. dpkg is checked first: Debian can carry an `rpm`
+    binary as an ordinary package, but an rpm distro with dpkg is rare.
     """
     if shutil.which("dpkg"):
         return "deb"
@@ -308,8 +378,16 @@ def _linux_package_format() -> Literal["deb", "rpm"]:
 def _linux_package_asset(
     assets: tuple[ReleaseAsset, ...], version: str
 ) -> ReleaseAsset | None:
-    deb = _asset_by_name(assets, f"netllm_{version}_amd64.deb")
-    rpm = _asset_by_glob(assets, "netllm-*.rpm") or _asset_by_glob(assets, "*.rpm")
+    if platform.machine().lower() not in _LINUX_PACKAGE_ARCHES:
+        # An amd64 package on an arm64 box installs nothing useful; the
+        # release page (the no-asset fallback) is the honest answer.
+        return None
+    deb = _asset_by_name(assets, f"netllm_{version}_amd64.deb") or _asset_by_glob(
+        assets, "netllm_*_amd64.deb"
+    )
+    rpm = _asset_by_glob(assets, "netllm-*.x86_64.rpm") or _asset_by_glob(
+        assets, "netllm-*.rpm"
+    )
     if _linux_package_format() == "rpm":
         return rpm or deb
     return deb or rpm
@@ -322,6 +400,17 @@ def select_asset(
     # Upgrade channel, not lifecycle channel: an editable checkout run by a
     # systemd unit is started with systemctl but upgraded with git.
     method = install_method or get_upgrade_channel()
+    if (
+        install_method is None
+        and method == "source"
+        and sys.platform == "win32"
+        and not is_editable_install()
+    ):
+        # The portable zip (`uv sync --no-editable` into a bundled venv) with
+        # no NetllmAgent service registered — the setup windows-install.md
+        # recommends while F-34 keeps the service broken. It is not a git
+        # checkout, so "git pull && uv sync" was the wrong instruction.
+        method = "windows-zip"
     version = release.version
 
     if method == "homebrew":
@@ -346,7 +435,7 @@ def select_asset(
     # when probing cross-platform upgrade copy.
     if method == "linux-systemd":
         asset = _linux_package_asset(release.assets, version)
-    elif method == "windows-service":
+    elif method in ("windows-service", "windows-zip"):
         asset = _asset_by_name(
             assets=release.assets,
             name=f"netllm-{version}-windows-x64.zip",
@@ -442,20 +531,40 @@ async def fetch_sha256_for_asset(
     # None and the UI reported "no checksum for this release" for releases that
     # ship one — the failure was invisible because a missing sha256 rendered as
     # nothing at all.
-    response = await client.get(
-        url, headers={"User-Agent": USER_AGENT}, follow_redirects=True
-    )
+    try:
+        response = await client.get(
+            url, headers={"User-Agent": USER_AGENT}, follow_redirects=True
+        )
+    except httpx.HTTPError:
+        return None
     if response.status_code != 200:
         return None
     if url.endswith("SHA256SUMS"):
-        return parse_sha256_sidecar_text(response.text, asset_name)
-    digest = response.text.strip().split()[0]
-    return digest.lower() if digest else None
+        digest = parse_sha256_sidecar_text(response.text, asset_name)
+    else:
+        parts = response.text.strip().split()
+        digest = parts[0].lower() if parts else None
+    # A 200 that is not a checksum (an HTML error page from a proxy or a
+    # captive portal) used to surface verbatim as the "sha256" a user was told
+    # to compare against. Only a 64-hex digest is one.
+    if digest is None or not _SHA256_RE.fullmatch(digest):
+        return None
+    return digest
 
 
 def verify_sha256(path: Path, expected_hex: str) -> bool:
-    digest = hashlib.sha256(path.read_bytes()).hexdigest().lower()
-    return digest == expected_hex.lower()
+    """True only when `path` hashes to `expected_hex`. Streams the file.
+
+    An empty or malformed expectation is a refusal, never a pass.
+    """
+    expected = (expected_hex or "").strip().lower()
+    if not _SHA256_RE.fullmatch(expected):
+        return False
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest() == expected
 
 
 def cleanup_cache(cache_dir: Path, *, keep_paths: list[Path] | None = None) -> None:
@@ -480,8 +589,9 @@ async def build_update_check_payload(
         client = httpx.AsyncClient(timeout=20.0)
 
     try:
-        release = await fetch_latest_release(client, force=force)
-        if release is None:
+        try:
+            release = await _fetch_latest_release_or_raise(client, force=force)
+        except ReleaseCheckError as exc:
             return {
                 "current": current,
                 "latest": current,
@@ -494,7 +604,7 @@ async def build_update_check_payload(
                 "sha256": None,
                 "upgrade_hint": None,
                 "can_auto_install": False,
-                "error": "Unable to fetch latest stable release",
+                "error": str(exc),
             }
 
         asset_info = select_asset(release)
@@ -504,10 +614,14 @@ async def build_update_check_payload(
             sha256 = await fetch_sha256_for_asset(client, release.assets, asset_name)
 
         update_available = compare_versions(current, release.version) < 0
+        # download_url falls back to the release *page* when no asset matched,
+        # so it cannot stand in for "there is a DMG to install". Auto-install
+        # also needs a published checksum: nothing installs unverified.
         can_auto = (
             get_install_method() == "app"
             and can_applications_auto_install()
-            and asset_info.get("download_url") is not None
+            and isinstance(asset_name, str)
+            and sha256 is not None
         )
 
         return {
