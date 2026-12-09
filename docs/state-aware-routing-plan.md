@@ -1,0 +1,444 @@
+# State-aware routing plan
+
+Status: **proposed, awaiting approval** (2026-12-09). Branch:
+`claude/state-aware-routing-f8de66`.
+
+## Why
+
+A live three-machine mesh (Linux gateway, Mac mini, MacBook Pro) showed the
+router knows **machines**, not **models**:
+
+| Symptom | Root cause in code |
+|---|---|
+| 3,068 requests to local Strata, 0 to peers | `RouterPool._select_local_spillover` (`pool.py`) only spills when local `in_flight >= spillover_max_local_in_flight` **and** a peer is strictly less loaded. `in_flight` is the router's own counter, not the engine's queue, so a slow engine running 1 request at a time never "looks" busy. |
+| Peers looked online while their engine advertised 0 models | A peer is materialised as **one** `Backend` (`swarm.py::peer_agent_backends`); its health comes from `GET /health` on the *agent* (`probe_agent_health_sync`), which says nothing about the engine. |
+| Nothing knows if a model is loaded, warm, fast, or how much context it has | `BackendHealth` carries `models: list[str]` and a Strata-only `engine_loaded`. No per-model record exists anywhere. |
+| mDNS found neither Mac; static IPs did | Peer join depends on discovery; there is no explicit pairing step (item 6). |
+| Pools used ephemeral IDs and loopback URLs | `ModelPool.hosts` / `model_aliases` are hand-written strings that mean different things on each host (item 4). |
+| Too many interacting knobs | 8 strategies + policies + pools + aliases + sources + `mesh_coordinator` + `follow_gateway(_capacity)` + three in-flight caps. Each strategy is its own code path in `select_backend`. |
+
+The fix is one routing primitive (a per-(node, model) state record), one
+scoring function over it (estimated finish time), and session stickiness on
+top. Everything else in this plan supports those three.
+
+Lessons borrowed: NVIDIA PAIR (route on node-online + engine-enabled + exact
+model + load + GPU busy; approval-based pairing), LiteLLM (model groups,
+failure cooldowns), vLLM production-stack / llm-d / Dynamo (prefix/KV-aware
+session affinity), GPUStack (placement — out of scope here, noted in item 4).
+
+## Ground rules (apply to every phase)
+
+- **Wire changes are additive.** New heartbeat/status keys only; nothing
+  renamed or removed. An older peer ignores them (`handle_heartbeat` builds
+  `PeerRecord` from explicit `.get()` calls), a newer agent treats their
+  absence as "unknown" (the UI-4a convention in `swarm.py`). This is what
+  keeps one minor of skew working (`docs/mesh-upgrade.md`).
+- **Config changes are additive** in phases 1–3: new keys with defaults,
+  so `CURRENT_SCHEMA_VERSION` (3) does not move and no migration is needed.
+  A migration (`config_migrations._v3_to_v4`) is reserved for phase 4 when
+  aliases change shape, with a golden pair in
+  `tests/fixtures/config-generations/`.
+- **Unknown degrades, never excludes.** A missing field uses a prior; a
+  filter that would empty the candidate list is dropped (the
+  `max_in_flight_per_backend` rule: never fail a request because of a cap).
+- **Routing invariants stay where they are.** `x-netllm-backend` pin
+  (`selection.py`, before the pool), `x-netllm-local-only` / hop guard
+  (`routing_policy` + candidacy filter), drain (draining peer omitted in
+  `peer_agent_backends`), sources/policies (resolve strategy before
+  selection), `exclude_ids`, cloud allowlist, capacity caps and the mesh
+  coordinator all run **before** scoring. Scoring only replaces the final
+  "pick one of these candidates" step.
+- `netllm-core` stays pure: no FastAPI, no vendor SDK, no network in the
+  scorer. Engine probes live in `netllm-discovery`; the poll loop in
+  `netllm-agent`.
+
+---
+
+## Item 1 — per-(node, model) state record
+
+### Data shape
+
+New module `netllm_core/model_state.py`:
+
+```python
+@dataclass
+class ModelState:
+    backend_id: str            # pool row id ("ollama", "peer:ab12cd34", ...)
+    model: str                 # served id on that engine
+    installed: bool = True     # on disk / in catalog
+    loaded: bool | None = None # resident in memory; None = engine can't say
+    context_len: int | None = None    # loaded context window (tokens)
+    prefill_tps: float | None = None  # EWMA prompt tok/s
+    decode_tps: float | None = None   # EWMA generation tok/s
+    ttft_ms: float | None = None      # EWMA time to first token
+    load_s: float | None = None       # EWMA observed cold-load time
+    queue_running: int | None = None  # engine-reported, not router in_flight
+    queue_waiting: int | None = None
+    gpu_free_mb: int | None = None
+    gpu_busy: float | None = None     # 0..1 (KV-cache usage / utilisation)
+    samples: int = 0                  # passive observations folded in
+    updated_epoch_s: float = 0.0      # wall clock (UI ageing only)
+    source: str = ""                  # "probe" | "passive" | "probe+passive" | "peer"
+```
+
+`ModelStateStore` (same module) holds `dict[(backend_id, model), ModelState]`
+plus per-backend router RTT. It lives on `RouterPool` (`pool.model_state`),
+next to the health cache, so `merge_backends` / `prune_*_rows` can drop
+entries for rows that disappear. Every field except the key is optional and
+merges field-by-field: a probe that knows `loaded` but not speed never wipes
+a passive speed EWMA.
+
+### Sources
+
+| Engine | Endpoint (loopback only, read-only, no inference) | Fields |
+|---|---|---|
+| Ollama | `GET /api/ps` (+ catalog from `/v1/models` already probed) | `loaded` (present in ps), `context_len` (`context_length`), `gpu_free_mb` estimate from `size_vram` vs `size`, `expires_at` |
+| LM Studio | `GET /api/v0/models` | `loaded` (`state == "loaded"`), `context_len` (`loaded_context_length` else `max_context_length`), quant/arch for item 4 |
+| vLLM | `GET /metrics` (Prometheus text) + `/v1/models` `max_model_len` | `queue_running` (`vllm:num_requests_running`), `queue_waiting` (`vllm:num_requests_waiting`), `gpu_busy` (`vllm:gpu_cache_usage_perc` / `vllm:kv_cache_usage_perc`), `context_len`, `loaded=True` |
+| oMLX | admin payload already parsed by `local.probe_omlx_admin` | `loaded` (`loaded_models`) |
+| Strata | `GET /health` (`loaded`) + `/v1/models` state (`parse_strata_models_payload`) | `loaded` |
+| FreeToken / cloud / custom | none | passive only |
+
+Parsers are pure functions in a new `netllm_discovery/engine_state.py`
+(`parse_ollama_ps`, `parse_lmstudio_models`, `parse_vllm_metrics`, ...),
+each `dict | str -> list[ModelState]`, tolerant of missing keys, unit-tested
+on captured fixtures. One async `poll_engine_state(backend, client)` per
+provider. The agent runs a background loop (`swarm_tasks`) every
+`ENGINE_POLL_S = 5` s over **local** rows only, writing into
+`pool.model_state`. Loopback GETs only — routine scans must never force a
+model load (the rule already stated in `local._probe_url`).
+
+**Passive measurement.** `AttemptRecorder.success` (`accounting.py`) is the
+one ledger every surface already passes through and already measures
+`ttft_s`, `prompt_tokens`, `completion_tokens` and total latency. It gains
+one call: `pool.model_state.observe(backend.id, upstream_model, ttft_s,
+latency_s, prompt_tokens, completion_tokens)`, which updates
+`prefill_tps = prompt_tokens / ttft_s`, `decode_tps = completion_tokens /
+(latency_s − ttft_s)` and `ttft_ms` as EWMAs (α = 0.2, same constant as
+`latency_ema_ms`), skipping fields it cannot compute (non-streaming has no
+TTFT → decode from total latency only when prompt is small). A first
+request that took ≫ the steady TTFT on a row that was `loaded=False` feeds
+`load_s`.
+
+### Wire / heartbeat
+
+Heartbeat = `status_payload()`. Additive key:
+
+```json
+"model_state": {
+  "v": 1,
+  "rows": [
+    {"backend_id": "ollama", "model": "qwen3:30b-a3b-q4_K_M",
+     "installed": true, "loaded": true, "context_len": 32768,
+     "prefill_tps": 812.4, "decode_tps": 41.0, "ttft_ms": 380,
+     "queue_running": 1, "queue_waiting": 0, "gpu_busy": 0.42,
+     "samples": 57, "updated_epoch_s": 1765260000.0}
+  ]
+}
+```
+
+- Only **local** rows are reported (no transitive echo — same rule as
+  `_peer_local_rows`).
+- Capped at `MAX_MODEL_STATE_ROWS = 64`; floats rounded to 1 dp; `null`/absent
+  fields omitted. ~150 bytes/row.
+- `v` is a payload-local generation, not the (non-existent) wire generation:
+  a receiver that sees `v > 1` reads the fields it knows and ignores the rest.
+- Receiver: `normalize_model_state(raw) -> list[ModelState]` in `swarm.py`,
+  absent-tolerant like `normalize_peer_providers`. `PeerRecord.model_state`
+  holds it. `refresh_local_backends` hands it to the pool keyed as
+  `peer:<agent_id>`.
+- Router RTT to a peer: timed `GET /health` in
+  `SwarmRegistry.refresh_peer_routing_if_stale` (already runs every 15 s),
+  EWMA into `model_state.rtt_ms[peer_id]`; fallback to `latency_ema_ms`.
+
+**Fixing "online with 0 models":** a peer whose heartbeat carries
+`model_state` with zero `installed` rows for the requested model is not a
+candidate for it, regardless of `GET /health`. A peer that sends no
+`model_state` (older build) keeps today's behaviour.
+
+### Mixed version
+
+| Sender → receiver | Behaviour |
+|---|---|
+| new → old | old ignores `model_state`; routes by heartbeat `backends`/`in_flight` as today |
+| old → new | no `model_state` → peer row scored from the receiver's **own passive EWMAs** for `peer:<id>` (it measures every forward it makes), else priors |
+| new → new | full state |
+
+### Surfaces
+
+`GET /netllm/v1/status` already *is* the heartbeat, so the dashboard and
+`netllm status` get the data for free. Phase 1 adds a compact table to
+`netllm status --verbose` (node, model, loaded, ctx, tok/s, queue). A
+dashboard panel is a follow-up (control-parity: read-only data, no config
+field, so no ledger row needed).
+
+---
+
+## Item 2 — one scoring function
+
+### The function
+
+`netllm_core/scoring.py`, pure:
+
+```
+eta_s(candidate, req) =
+      rtt_s                                   # 0 for local rows
+    + queue_wait_s                            # ahead / parallel × service_s
+    + cold_penalty_s                          # load_s (or prior) if loaded is False
+    + req.prompt_tokens / prefill_tps         # minus cached prefix (item 3)
+    + req.expected_output / decode_tps
+    + bias_s(strategy, candidate)             # preset, below
+```
+
+- `ahead = max(queue_running + queue_waiting, router in_flight)` —
+  the engine's real queue when known, our own counter otherwise. For a
+  peer row, router `in_flight` is already heartbeat load + our hops.
+- `parallel` = engine parallelism: `Backend.max_concurrency` if set, else
+  provider prior (vLLM 8, others 1).
+- `service_s` = this request's own prefill+decode estimate on that node.
+- `req.prompt_tokens` ≈ `len(json(messages|input|prompt|system)) / 4`,
+  computed once in the request plan (cheap; no tokenizer).
+- `req.expected_output` = `min(max_tokens, 1.5 × EWMA(observed output for
+  this model))`, default 256 when nothing is known.
+- **Unknown speeds** take the median of known candidates for the same
+  model, else priors (`PREFILL_PRIOR_TPS = 300`, `DECODE_PRIOR_TPS = 25`,
+  `COLD_LOAD_PRIOR_S = 20`). Equal unknowns cancel, so with no state at all
+  the score collapses to queue depth + RTT + bias — i.e. load-aware.
+- **Context fit:** skip candidates whose `context_len` is known and
+  `< prompt_tokens + expected_output`. If that skips everyone, keep everyone.
+- **Peer rows:** score each of the peer's reported engine rows for the
+  model and take the minimum (the peer will itself pick its best engine),
+  plus RTT.
+- Pool substitutes (`_collect_literal_and_overflow` overflow tier) are
+  scored too, with `SUBSTITUTE_PENALTY_S = 30` — they win only when every
+  literal host is badly queued. This replaces the bespoke tier logic in
+  `_select_local_spillover_pooled` under the new scorer.
+
+Selection = `min(eta_s)`; exact ties rotate via the existing
+`_round_robin_idx` (the `least_load` fairness fix).
+
+### Strategy names become weight presets
+
+| Strategy | Under `scoring = "eta"` |
+|---|---|
+| `auto`, `least_load`, `latency_weighted` | pure ETA (`bias = 0`) |
+| `local_spillover` | ETA + `REMOTE_BIAS_S = 1.5` on remote rows: local until its queue costs ~1.5 s more than a peer — not "until 8 in flight" |
+| `local_first` | ETA + `REMOTE_BIAS_S = 60` on remote rows: local unless cold, full or context-misfit |
+| `round_robin`, `failover`, `batch_shard` | unchanged (ordering/deterministic placement are their contract), but candidates are first filtered by context fit and "installed" |
+
+`spillover_max_local_in_flight` becomes inert under `eta` (documented,
+kept for config compatibility); caps (`max_in_flight_per_backend`,
+`Backend.max_concurrency`, mesh coordinator) still filter before scoring.
+
+### Config + rollout
+
+One new key: `routing.scoring: Literal["legacy", "eta"] = "legacy"`.
+
+- Phase 2 ships it **opt-in**. The current behaviour is pinned by a large
+  test and contract-vector corpus; flipping it blind on a mesh nobody has
+  measured is the wrong first step. Recommended: set `scoring = "eta"` on
+  the gateway, watch `routed_requests` per peer, then on peers.
+- Next minor: default flips to `"eta"` for new configs and for
+  `ensure_lan_mesh_defaults` (one-shot, like `lan_defaults_applied`).
+- Minor after: `"legacy"` removed from the docs; the key stays readable.
+- Per-request override: `x-netllm-scoring: eta|legacy` (A/B testing on a
+  live mesh without a restart). Constant in `models.py` next to
+  `STRATEGY_HEADER`.
+- Mixed version: scoring is a per-gateway decision; `follow_gateway`
+  propagates `routing_strategy` only, not `scoring`, so nothing changes for
+  older peers. `peer_config_warnings` notes scoring drift like it notes
+  strategy drift.
+- Control parity: `routing.scoring` gets a dashboard select; macOS gets a
+  dated `[[field]]` row in `tests/conformance/ledgers/control-parity.toml`
+  until the Swift Settings picker lands (no Swift build in this lane).
+
+---
+
+## Item 3 — session stickiness for prompt-cache reuse
+
+### Key
+
+Resolved once in the request plan, first match wins:
+
+1. `x-netllm-session` header (new constant `SESSION_HEADER`).
+2. Anthropic `metadata.user_id` / OpenAI `user` + the conversation's
+   first user message (a user with several conversations must not collapse
+   to one key).
+3. Derived: `sha256(model ‖ system ‖ first user message[:4 KiB])`. Stable
+   across turns of one conversation (turns append), differs between
+   conversations. Only for chat/messages/responses surfaces with ≥ 1
+   message; embeddings never get a key.
+
+### Placement
+
+Reuse the HRW machinery in `pool.py`: the sticky node is
+`argmax _hrw_score(key, b.id)` over candidates that **survive the hard
+filters** (exclude_ids, context fit, caps). HRW's property is exactly what
+affinity needs: adding/removing a node only remaps keys that scored highest
+on that node.
+
+### Scoring integration (needs `scoring = "eta"`)
+
+- On the sticky node, prefill cost drops to the **new** tokens only:
+  `prompt_tokens − cached_prefix_tokens`, where the cached prefix is every
+  message except the last. Elsewhere, full prefill.
+- **Hysteresis:** keep the sticky node if
+  `eta_sticky ≤ eta_best × 1.5 + 2 s`. Yield when the sticky node is much
+  slower (a peer with a shorter queue wins after ~1 turn of queueing) or
+  full (at cap → filtered before scoring).
+- Agent hops: the gateway forwards the resolved key as `x-netllm-session`
+  in `_peer_forward_headers`, so the terminating peer sticks to the same
+  local engine among its own. An older peer ignores the header — no harm.
+- `round_robin`/`failover`/`batch_shard` ignore the key; `batch_shard`
+  already has its own HRW `shard_key`.
+- Telemetry: `sticky_hits` / `sticky_yields` counters in `status_payload`
+  (additive).
+
+---
+
+## Item 4 — automatic model identity (plan only)
+
+`netllm_core/model_identity.py`: `identity(model_id, engine_meta) ->
+ModelIdentity(family, params_b, quant, hf_repo | None)`. Parse rules per
+engine naming scheme (Ollama `qwen3:30b-a3b-q4_K_M`, LM Studio
+`lmstudio-community/Qwen3-30B-A3B-GGUF` + `quantization`, MLX
+`mlx-community/Qwen3-30B-A3B-4bit`, vLLM HF repo ids). `hf_repo` wins when
+an engine reports it. Two served ids are the **same weights** when
+`(family, params_b, quant-class)` match; quant-class buckets 4/5/6/8/16-bit
+so `Q4_K_M` ≈ MLX 4-bit (configurable strictness:
+`routing.identity = "strict" | "family"`).
+
+`ModelResolver` gains an identity stage after exact and before pool
+overflow; hand-written `model_aliases` still win (existing stage order).
+Identity rides in `model_state` rows (`family`, `params_b`, `quant`,
+`hf_repo`) so a gateway groups peers' models without parsing their names.
+Pools/aliases referencing loopback URLs or ephemeral ids get a doctor
+warning and a migration (`v3 → v4`) that rewrites host refs to
+`peer:<agent_id>` where the URL matches a known peer. Placement (GPUStack
+style: which node should *load* what) is out of scope.
+
+## Item 5 — verify on join (plan only)
+
+When a peer first appears, or its set of installed models changes
+(diff of `model_state` rows), the receiving agent sends a 1-token
+completion per **model group** (item 4) through the normal forward path,
+`max_tokens = 1`, with a `x-netllm-probe: verify` header (excluded from
+telemetry). Only `loaded=True` models are probed (never force a load);
+unloaded models stay routable as "unverified, cold" with the cold penalty.
+`ModelState.verified: bool | None` and `verified_epoch_s`. Routing:
+verified → normal; failed → excluded with a cooldown (LiteLLM-style,
+`30 s × 2^n`, max 10 min) and re-verified when the cooldown expires or the
+peer's model set changes. Unknown (`None`) → routable (older peers can't
+be verified by the new path; they keep today's behaviour). Budget: at most
+one probe per (peer, group) per cooldown; probes run off the request path.
+
+## Item 6 — PAIR-style pairing (plan only)
+
+Builds on `cluster_token` + `netllm join`:
+
+1. `netllm pair <gateway-url>` on the new machine: generates an Ed25519
+   node keypair (`~/.config/netllm/node_key`), POSTs
+   `/netllm/v1/pair/request {agent_id, hostname, pubkey, listen_urls}`.
+   The gateway shows a 6-digit code derived from both pubkeys
+   (SAS) in the dashboard / menubar / `netllm pair --list`.
+2. Operator approves on the gateway (`netllm pair approve <code>` or the
+   dashboard button). The gateway returns the `cluster_token` and its
+   known peer list, signed; the new node writes `swarm.peers` (static,
+   so mDNS is a hint, not a dependency) and the token.
+3. Paired peers are recorded in `swarm.paired = [{agent_id, pubkey}]`;
+   `swarm.require_pairing = true` makes heartbeats from unpaired agent ids
+   rejected even with a valid token.
+
+`netllm join --token` keeps working (token = "pre-approved"). mTLS later:
+each node's keypair signs a cert by a mesh CA the gateway holds; uvicorn
+`ssl_cert_reqs=CERT_REQUIRED`; peer URLs move to `https://`; the
+`peer_listen_candidates` failover already tolerates scheme changes.
+Costs: cert rotation, a CA on the gateway, macOS keychain integration.
+
+## Item 7 — background service hardening (plan only)
+
+- **Restart on failure:** Linux unit already has `Restart=on-failure`
+  (`packaging/linux/netllm.service`); add `StartLimitIntervalSec=0` and
+  `WatchdogSec=30` with `sd_notify` from the agent. macOS: LaunchAgent
+  `KeepAlive {SuccessfulExit=false}` for the Homebrew service; the menubar
+  app already supervises its child. Windows: `sc failure NetllmAgent
+  reset= 86400 actions= restart/3000`.
+- **Keep awake while serving:** `netllm_core/platform.keep_awake(reason)`
+  context manager held while `in_flight > 0` or within N minutes of the
+  last request: macOS `caffeinate -i -w <pid>` (or IOPMAssertion via the
+  app), Linux `systemd-inhibit --what=sleep:idle`, Windows
+  `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`. Config
+  `agent.keep_awake = "serving" | "always" | "off"`.
+- **Coordinated mesh updates:** `netllm update --mesh` on the gateway:
+  gateway first (the mesh-upgrade.md rule), then each peer in turn via an
+  authenticated `/netllm/v1/admin/update` that drains (`drain on`), waits
+  for `in_flight == 0`, updates via `update.py`'s asset selection, restarts
+  through the platform lifecycle, and the gateway waits for its heartbeat
+  with the new version before moving on. Skew never exceeds one minor.
+
+---
+
+## Phases
+
+| Phase | Scope | Ships behind | Done when |
+|---|---|---|---|
+| **1** | Item 1: `model_state.py`, engine parsers + poll loop, passive observe in `AttemptRecorder`, heartbeat `model_state`, peer ingest, RTT EWMA, `netllm status` table | nothing (data only; routing unchanged) | state visible in `/netllm/v1/status` for local + peer rows; tests green |
+| **2** | Item 2: `scoring.py`, `routing.scoring`, presets, context fit, peer "0 installed" exclusion, `x-netllm-scoring` | `routing.scoring = "eta"` | ETA picks the faster/idle node in unit + two-agent tests; legacy tests untouched |
+| **3** | Item 3: session key, HRW sticky + prefix discount + hysteresis, hop forwarding | `scoring = "eta"` | conversation turns stick; yields when sticky node is slow/full |
+| 4 | Item 4 identity + v3→v4 config migration | `routing.identity` | |
+| 5 | Item 5 verify on join + cooldowns | default on, unknown = routable | |
+| 6 | Item 6 pairing (mTLS later) | `swarm.require_pairing` | |
+| 7 | Item 7 service hardening + mesh update | per-platform | |
+
+Phases 1–3 are the speed win; 4–7 are each independently shippable.
+
+## Test plan
+
+Unit (`tests/`):
+
+- `test_model_state.py` — field-by-field merge, EWMA maths, passive
+  observe skips uncomputable fields, prune on row removal, wire round-trip,
+  `normalize_model_state` on junk (string, nulls, negative counts, `v: 9`,
+  >64 rows).
+- `test_engine_state_parsers.py` — captured fixtures for Ollama `/api/ps`,
+  LM Studio `/api/v0/models` (old and new shapes), vLLM `/metrics` (v0 and
+  v1 metric names), Strata, oMLX; missing keys → `None`, never raise.
+- `test_scoring.py` — ETA components; unknowns cancel; median imputation;
+  context-fit skip and "skip everyone → keep everyone"; cold penalty;
+  presets (`local_spillover` spills once local queue cost > 1.5 s;
+  `local_first` holds local unless cold); peer row = min over its engines
+  + RTT; substitute penalty; tie rotation.
+- `test_session_affinity.py` — key derivation stable across turns and
+  different across conversations; header wins; HRW minimal remap on
+  membership change; prefix discount; hysteresis yield on slow/full
+  sticky node; embeddings never sticky.
+- Existing `test_pool.py`, `test_routing_*`, contract vectors: unchanged
+  and green with `scoring = "legacy"` (the default) — that is the
+  regression gate for "nothing moved unless you opted in".
+
+Integration:
+
+- `test_peer_heartbeat_enrichment.py` extension: heartbeat carries
+  `model_state`; receiver ingests; peer with 0 installed rows is not a
+  candidate.
+- `test_mesh_version_skew.py` extension: old-shape heartbeat (no
+  `model_state`) → passive/prior scoring; new-shape heartbeat to an
+  old-shape handler (simulated by stripping) → no error.
+- Two-agent (`test_e2e_two_agents.py` style, stub upstreams with
+  controllable latency): with `scoring = "eta"`, a slow local engine and an
+  idle fast peer → traffic moves to the peer; sticky session stays put
+  across turns until the sticky node is saturated.
+
+Live (maintainer, after merge): `scripts/live-routing-smoke.sh` gains a
+`NETLLM_SCORING=eta` lane; compare `routed_requests` per node before/after
+on the three-machine mesh. Not run from this branch — the live agent and
+`~/.config/netllm/config.toml` are owned by a separate session.
+
+## Out of scope / risks
+
+- Token estimate is chars/4. Good enough to rank nodes; not a budget.
+- vLLM metric names changed between v0 and v1; parser accepts both.
+- Ollama `context_length` in `/api/ps` exists only in newer releases;
+  older ones give `None` → no context filtering for them.
+- A peer that lies in `model_state` can attract traffic. Same trust model
+  as today's heartbeat `in_flight`; pairing (item 6) is the fix.
