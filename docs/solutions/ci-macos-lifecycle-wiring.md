@@ -9,7 +9,7 @@ Insert after the `sdk:` job block and before `packaging-smoke:`:
 ```yaml
   menubar-lifecycle:
     needs: lint
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
