@@ -16,23 +16,31 @@ dependency graph found (dependency-graph.md §1.4).
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from netllm_core.mesh_capacity import PeerCapacityView
 from netllm_core.models import (
     DEFAULT_SOURCE_ID,
     HOPS_HEADER,
     LOCAL_ONLY_HEADER,
+    SESSION_HEADER,
     SOURCE_HEADER,
     Backend,
 )
+from netllm_core.session_affinity import SESSION_KEY_MAX_LEN
 from netllm_core.source_identity import resolve_source
+from netllm_discovery.engine_state import AUTHORITATIVE_PROVIDERS, poll_engine_state
 from netllm_discovery.local import (
+    _is_loopback_target,
     loopback_async_client,
     scan_local_providers,
     scan_results_to_backends,
+    verifying_async_client,
 )
 from netllm_discovery.strata import (
     StrataCapacityError,
@@ -46,11 +54,77 @@ from netllm_agent.metrics import BACKEND_HEALTH, BACKEND_IN_FLIGHT
 
 from .cloud import LEGACY_CLOUD_BACKEND_IDS
 
+logger = logging.getLogger(__name__)
+
 __all__ = ["BackendsMixin", "scan_local_providers"]
 
 
 class BackendsMixin:
     """Discovery, pool refresh, health publish and upstream clients."""
+
+    async def _revalidate_local_scan(self) -> None:
+        async with self._local_scan_lock:
+            if (
+                self._local_scan_cache is not None
+                and time.monotonic() - self._local_scan_at < self._local_scan_ttl_s
+            ):
+                return
+            try:
+                local = await self._scan_local_backends()
+            except Exception as exc:
+                logger.debug("background provider scan failed: %s", exc)
+                return
+            self._local_scan_cache = local
+            self._local_scan_at = time.monotonic()
+
+    async def refresh_background_state(self, *, include_health: bool = True) -> None:
+        """One pass of the background state loop (every ENGINE_POLL_S).
+
+        Everything here used to run on the request path: peer address
+        selection (blocking probes per peer URL, on the event loop) and
+        stale health probes (inline in selection). Now requests only read
+        what this keeps fresh. Each step is isolated so one slow or failing
+        step does not starve the others.
+        """
+        steps: tuple[tuple[str, Any], ...] = (
+            ("engine state", self.poll_engine_states),
+        )
+        if include_health:
+            steps += (
+                ("peer routes", self._refresh_peer_routes),
+                ("health", self._refresh_stale_health),
+            )
+        for name, step in steps:
+            try:
+                await step()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("background %s refresh failed: %s", name, exc)
+
+    async def _refresh_peer_routes(self) -> None:
+        if self.config.routing.allow_remote:
+            await asyncio.to_thread(self.swarm.refresh_peer_routing_if_stale)
+
+    async def _refresh_stale_health(self) -> None:
+        """Probe rows whose cached health is missing or past its TTL
+        (local, cloud and peer), so selection never has to."""
+        await self.warm_peer_health()
+        await asyncio.to_thread(self.pool.refresh_stale_health)
+
+    async def warm_peer_health(self) -> None:
+        """Probe peers that have never been probed (or are due) in the
+        background, so a heartbeating peer never sits in "unknown" and
+        selection finds its health already cached instead of paying a sync
+        probe — or skipping it. Live (2026-12-09): a reachable, heartbeating
+        MacBook Pro showed ``unknown`` / ``last_check: null`` for 20+ min
+        after a gateway restart and served none of 6 concurrent requests.
+        Non-forced: fresh cache entries are left alone (``health_ttl_s``).
+        """
+        if not self.config.routing.allow_remote:
+            return
+        self.pool.merge_backends(self.swarm.peer_agent_backends())
+        await asyncio.to_thread(self.pool.refresh_peer_health)
 
     async def refresh_local_backends(
         self,
@@ -76,6 +150,21 @@ class BackendsMixin:
             return self._local_scan_cache
 
         local = _cached_scan()
+        if (
+            local is None
+            and self._background_state
+            and self._local_scan_cache is not None
+            and not (force_scan or persist_provider_urls)
+        ):
+            # Stale-while-revalidate: once the background state loop runs,
+            # a request never waits on the provider scan (its 1-token
+            # diagnose probes took 10 s+ on the first request after a quiet
+            # period). Serve the last scan; refresh it off the request path,
+            # one refresh at a time. Kept request-driven, not periodic,
+            # because the scan sends inference to the engines.
+            local = self._local_scan_cache
+            if not self._local_scan_lock.locked():
+                self._spawn_background(self._revalidate_local_scan())
         if local is None:
             async with self._local_scan_lock:
                 # Another waiter may have refreshed while we queued.
@@ -88,7 +177,11 @@ class BackendsMixin:
                     self._local_scan_cache = local
                     self._local_scan_at = time.monotonic()
         if self.config.routing.allow_remote:
-            self.swarm.refresh_peer_routing_if_stale()
+            if not self._background_state and self.swarm.peers:
+                # Without the background loop (tests, one-shot CLI paths)
+                # keep the old inline refresh, but never on the event loop:
+                # it is a series of blocking HTTP probes per peer address.
+                await asyncio.to_thread(self.swarm.refresh_peer_routing_if_stale)
             remote = self.swarm.peer_agent_backends()
         else:
             remote = []
@@ -105,6 +198,7 @@ class BackendsMixin:
             if p.agent_id != self.config.agent.agent_id
         }
         self.pool.set_peer_capacity(peer_capacity)
+        self._ingest_peer_model_state()
         # The registry is authoritative for peers: rows for peers it no
         # longer tracks must not linger in the pool.
         self.pool.prune_peer_rows({b.base_url for b in remote})
@@ -184,6 +278,76 @@ class BackendsMixin:
         if backend.health is not None:
             backend.health.engine_loaded = True
 
+    def _ingest_peer_model_state(self) -> None:
+        """Hand heartbeat-reported peer state + RTT to the pool's store."""
+        store = self.pool.model_state
+        for peer in self.swarm.peers.values():
+            if peer.agent_id == self.config.agent.agent_id:
+                continue
+            bid = f"peer:{peer.agent_id}"
+            if peer.model_state is not None:
+                store.set_peer_rows(bid, peer.model_state)
+            if peer.rtt_ms > 0:
+                store.observe_rtt(bid, peer.rtt_ms)
+                # Consumed: the registry re-measures every refresh interval,
+                # and folding the same sample in twice would skew the EWMA.
+                peer.rtt_ms = 0.0
+
+    def local_state_backend_ids(self) -> set[str]:
+        """Rows whose model state this node owns and advertises.
+
+        Local engines only: peer rows are someone else's report (re-gossiping
+        them would echo state around the mesh) and cloud rows have no engine.
+        """
+        return {
+            b.id
+            for b in self.pool.backends
+            if b.local and not b.cloud_provider and not b.id.startswith("peer:")
+        }
+
+    async def poll_engine_states(self) -> int:
+        """One read-only probe pass over local engines into ``pool.model_state``.
+
+        Returns the number of backends that answered. Never triggers
+        inference (engine_state module contract). Failures leave the store
+        untouched: "no answer" is not "nothing loaded".
+        """
+        rows = [
+            b
+            for b in self.pool.backends
+            if b.enabled and b.id in self.local_state_backend_ids()
+        ]
+        if not rows:
+            return 0
+        answered = 0
+        async with (
+            loopback_async_client() as local_client,
+            verifying_async_client() as remote_client,
+        ):
+            for b in rows:
+                client = (
+                    local_client if _is_loopback_target(b.base_url) else remote_client
+                )
+                try:
+                    states = await poll_engine_state(
+                        b.provider,
+                        b.base_url,
+                        client,
+                        api_key=b.resolve_api_key(),
+                    )
+                except Exception as exc:  # defensive: a parser bug must not
+                    logger.debug("engine state poll %s failed: %s", b.id, exc)
+                    continue
+                if states is None:
+                    continue
+                answered += 1
+                self.pool.model_state.apply_probe(
+                    b.id,
+                    states,
+                    authoritative=b.provider in AUTHORITATIVE_PROVIDERS,
+                )
+        return answered
+
     def invalidate_local_scan_cache(self) -> None:
         """Drop the TTL-cached provider scan.
 
@@ -239,6 +403,11 @@ class BackendsMixin:
             resolved = resolve_source(headers=hdrs, sources=self.config.routing.sources)
             if resolved.id != DEFAULT_SOURCE_ID:
                 out[SOURCE_HEADER] = resolved.id
+            session = hdrs.get(SESSION_HEADER, "")
+            if session:
+                # Item 3: same conversation key on the terminating peer, so
+                # it sticks to the same local engine (older peers ignore it).
+                out[SESSION_HEADER] = session[:SESSION_KEY_MAX_LEN]
             return out
         return None
 

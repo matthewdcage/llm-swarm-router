@@ -8,6 +8,7 @@ proxy surface runs (plan §3 Phase 4).
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from typing import Any
 
@@ -17,6 +18,8 @@ from netllm_core.models import (
     HOPS_HEADER,
     LOCAL_ONLY_HEADER,
     MAX_FORWARD_HOPS,
+    SCORING_HEADER,
+    SESSION_HEADER,
     STRATEGY_HEADER,
     Backend,
     SourceConfig,
@@ -27,6 +30,8 @@ from netllm_core.routing_policy import (
     resolve_routing,
 )
 from netllm_core.scenarios import Scenario, classify_scenario
+from netllm_core.scoring import estimate_request
+from netllm_core.session_affinity import session_affinity
 from netllm_core.source_identity import ResolvedSource, resolve_source
 from netllm_sdk_anthropic.client import AnthropicUpstreamError
 from netllm_sdk_openai.client import OpenAIUpstreamError
@@ -178,6 +183,7 @@ class PolicyMixin:
             header_local_only=self._wants_local_only(hdrs),
             header_strategy=hdrs.get(STRATEGY_HEADER),
             header_backend=hdrs.get(BACKEND_PIN_HEADER),
+            header_scoring=hdrs.get(SCORING_HEADER),
             cloud=self.config.cloud,
             source=source,
             scenario=scenario,
@@ -387,6 +393,23 @@ class PolicyMixin:
         shard = extract_shard_context(payload, hdrs)
         self._source_admit(resolved_source.id, source_cfg)
         exact_model_only = self._incoming_hops(hdrs) >= 1
+        estimate = estimate_request(payload)
+        if routing.scoring == "eta" and spec_for(surface).required_capability == (
+            "chat"
+        ):
+            # Item 3: conversation key + what the sticky node has cached.
+            # The resolved key rides in the plan's headers so an agent hop
+            # forwards it (_peer_forward_headers) and the terminating peer
+            # sticks among its own engines. Legacy scoring derives nothing,
+            # so its forwarded headers stay exactly as before (a caller's
+            # own x-netllm-session is still passed through).
+            session_key, cached = session_affinity(payload, hdrs, model)
+            if session_key:
+                estimate = dataclasses.replace(
+                    estimate, session_key=session_key, cached_prefix_tokens=cached
+                )
+                if hdrs.get(SESSION_HEADER) != session_key:
+                    hdrs = {**hdrs, SESSION_HEADER: session_key}
         return RequestPlan(
             surface=surface,
             headers=hdrs,
@@ -401,4 +424,5 @@ class PolicyMixin:
             api_key=api_key,
             exact_model_only=exact_model_only,
             policy_key=self._policy_key(model, api_format, resolved_source.id),
+            estimate=estimate,
         )

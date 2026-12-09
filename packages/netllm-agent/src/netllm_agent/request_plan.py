@@ -32,6 +32,7 @@ from typing import Any
 from netllm_core.models import SourceConfig
 from netllm_core.routing_policy import ResolvedRouting
 from netllm_core.scenarios import Scenario
+from netllm_core.scoring import RequestEstimate
 from netllm_core.source_identity import ResolvedSource
 
 from .shard import ShardContext
@@ -85,6 +86,10 @@ class RequestPlan:
     # no id — index alone breaks on reorder, and name alone breaks on the
     # empty default name. A stable ``RoutingPolicy.id`` is UI-9's job.
     policy_key: str = ""
+    # State-aware routing item 2: prompt-size / max_tokens estimate the ETA
+    # scorer reads (computed once, ≈ 4 chars/token). Item 3 adds the
+    # session key and cached prefix.
+    estimate: RequestEstimate = RequestEstimate()
 
     @property
     def api_format(self) -> str:

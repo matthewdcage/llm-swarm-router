@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from netllm_core.models import Backend
+from netllm_core.scoring import RequestEstimate
 
 from netllm_agent.candidates import CandidateSchedule, excluded_api_formats
 from netllm_agent.request_plan import RequestPlan
@@ -50,6 +51,8 @@ class SelectionMixin:
         cloud_provider_allowlist: frozenset[str] | None = None,
         extra_candidates: list[Backend] | None = None,
         required_capability: str | None = None,
+        scoring: str | None = None,
+        estimate: RequestEstimate | None = None,
     ) -> Backend | None:
         if pinned:
             backend = self.pool.backend_by_id(pinned)
@@ -138,6 +141,8 @@ class SelectionMixin:
                     cloud_provider_allowlist=cloud_provider_allowlist,
                     extra_candidates=extra_candidates,
                     required_capability=required_capability,
+                    scoring=scoring,
+                    estimate=estimate,
                 )
 
             if attempt == 1:
@@ -164,6 +169,8 @@ class SelectionMixin:
                     cloud_provider_allowlist=cloud_provider_allowlist,
                     extra_candidates=extra_candidates,
                     required_capability=required_capability,
+                    scoring=scoring,
+                    estimate=estimate,
                 )
             return self.pool.select_backend(
                 model,
@@ -177,6 +184,8 @@ class SelectionMixin:
                 cloud_provider_allowlist=cloud_provider_allowlist,
                 extra_candidates=extra_candidates,
                 required_capability=required_capability,
+                scoring=scoring,
+                estimate=estimate,
             )
 
         # Load-aware strategies keep balancing on retries — exclude_ids
@@ -189,6 +198,10 @@ class SelectionMixin:
             "round_robin",
             "local_spillover",
         }
+        if scoring == "eta":
+            # Under ETA scoring local_first is a preset, not an ordering:
+            # retries keep scoring (exclude_ids guarantees progress).
+            load_aware.add("local_first")
         if attempt == 1 or strategy in load_aware:
             use_strategy = strategy
         else:
@@ -207,6 +220,8 @@ class SelectionMixin:
             cloud_provider_allowlist=cloud_provider_allowlist,
             extra_candidates=extra_candidates,
             required_capability=required_capability,
+            scoring=scoring,
+            estimate=estimate,
         )
 
     def _mark_shard_success(self, shard: ShardContext | None) -> None:

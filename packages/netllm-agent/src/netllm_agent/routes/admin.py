@@ -173,6 +173,32 @@ def register(ctx: RouteContext) -> None:
         public = {k: v for k, v in payload.items() if k != "key_fingerprint"}
         return {**public, "persisted": persisted}
 
+    @app.post("/netllm/v1/admin/bench")
+    async def netllm_admin_bench(request: Request) -> dict[str, Any]:
+        """Benchmark this node's own engines (state-aware routing item 1b).
+
+        Body (all optional): ``model`` (one name), ``all`` (every chat model
+        in the catalog, not just loaded ones), ``allow_load`` (permit loading
+        an unloaded model — the only path that measures cold-load time).
+        Without ``allow_load`` an unloaded model is refused, never loaded.
+        Runs straight against the local engine, never through the pool.
+        """
+        gates.require_admin_access(request)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Expected a JSON object")
+        await service.refresh_local_backends()
+        await service.poll_engine_states()
+        model = body.get("model")
+        return await service.run_bench(
+            model=str(model) if model else None,
+            all_models=bool(body.get("all", False)),
+            allow_load=bool(body.get("allow_load", False)),
+        )
+
     @app.post("/netllm/v1/admin/drain")
     async def netllm_admin_drain(request: Request) -> dict[str, Any]:
         """Toggle this agent's drain state ahead of a planned restart or

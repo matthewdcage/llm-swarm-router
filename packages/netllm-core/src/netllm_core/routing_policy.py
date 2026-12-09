@@ -34,6 +34,9 @@ class ResolvedRouting:
     # cloud-tagged backends (Backend.cloud_provider) outside this set are
     # excluded from selection. Never excludes local/peer (non-cloud) rows.
     cloud_provider_allowlist: frozenset[str] = frozenset()
+    # State-aware routing item 2: "eta" | "legacy". Config value unless the
+    # request sent a valid x-netllm-scoring header.
+    scoring: str = "legacy"
 
 
 def match_routing_policy(
@@ -65,6 +68,7 @@ def resolve_routing(
     header_local_only: bool,
     header_strategy: str | None = None,
     header_backend: str | None = None,
+    header_scoring: str | None = None,
     cloud: CloudConfig | None = None,
     source: SourceConfig | None = None,
     scenario: str | None = None,
@@ -188,6 +192,10 @@ def resolve_routing(
         cloud_leads = False
 
     pinned = (header_backend or "").strip() or None
+    scoring = routing.scoring
+    requested_scoring = (header_scoring or "").strip().lower()
+    if requested_scoring in ("eta", "legacy"):
+        scoring = requested_scoring
 
     return ResolvedRouting(
         strategy=strategy,
@@ -197,4 +205,5 @@ def resolve_routing(
         pinned_backend=pinned,
         cloud_leads=cloud_leads,
         cloud_provider_allowlist=cloud_provider_allowlist,
+        scoring=scoring,
     )

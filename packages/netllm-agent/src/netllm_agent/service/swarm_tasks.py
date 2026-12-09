@@ -15,6 +15,8 @@ import asyncio
 import logging
 from typing import Any
 
+from netllm_core.machine_profile import normalize_machine_profile
+from netllm_core.model_state import normalize_model_state
 from netllm_discovery.swarm import (
     PeerRecord,
     normalize_peer_endpoints,
@@ -34,6 +36,9 @@ _SCAN_SOURCE_TO_DISCOVERY = {
 }
 
 logger = logging.getLogger(__name__)
+
+# Engine state poll cadence (state-aware routing item 1). Cheap loopback GETs.
+ENGINE_POLL_S = 5.0
 
 __all__ = ["SwarmTasksMixin"]
 
@@ -97,6 +102,7 @@ class SwarmTasksMixin:
                 hostname=payload.get("hostname", ""),
                 backends=payload.get("backends", []),
                 routing_strategy=payload.get("routing_strategy", ""),
+                routing_scoring=str(payload.get("routing_scoring") or ""),
                 version=payload.get("version", ""),
                 max_concurrency=int(payload.get("max_concurrency", 0) or 0),
                 draining=bool(payload.get("draining", False)),
@@ -111,6 +117,17 @@ class SwarmTasksMixin:
                 providers=normalize_peer_providers(payload.get("providers")),
                 peer_spillover_max_local_in_flight=spill,
                 peer_max_in_flight_per_backend=per_backend,
+                # State-aware routing item 1. None (key absent) = an older
+                # peer that reports no state — distinct from [] (a newer
+                # peer with nothing installed), which is authoritative.
+                model_state=(
+                    normalize_model_state(payload.get("model_state"))
+                    if "model_state" in payload
+                    else None
+                ),
+                machine_profile=normalize_machine_profile(
+                    payload.get("machine_profile")
+                ),
             )
         )
         await self.refresh_local_backends()
@@ -215,8 +232,32 @@ class SwarmTasksMixin:
             self._spawn_background(self._mdns_fallback_subnet_scan())
         if self.config.swarm.rediscover_interval_s > 0:
             self._spawn_background(self._rediscovery_loop())
+        self._background_state = True
+        self.pool.serve_stale_health = True
+        self._spawn_background(self._engine_state_loop())
+        self._spawn_background(self._auto_bench_loop())
         self.startup_warnings = warnings
         return warnings
+
+    async def _engine_state_loop(self) -> None:
+        """Poll local engines for per-model state every ENGINE_POLL_S.
+
+        Read-only GETs on this node's own engines (engine_state contract);
+        the results ride the next heartbeat as ``model_state``.
+        """
+        # First tick: engine state only. At startup every health entry is
+        # either fresh or absent (absent rows are probed on first use), so
+        # the health/peer-route refresh starts one interval later.
+        first = True
+        while True:
+            try:
+                await self.refresh_background_state(include_health=not first)
+                first = False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("engine state loop error: %s", exc)
+            await asyncio.sleep(ENGINE_POLL_S)
 
     async def _rediscovery_loop(self) -> None:
         """Bring back peers lost to sleep / Wi-Fi blips without a restart.

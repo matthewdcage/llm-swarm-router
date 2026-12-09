@@ -16,6 +16,7 @@ User-facing install, troubleshoot, editor wiring, platform matrix, CI/release, a
 | Learnings | `solutions/` — manual smoke gates: [menubar-adopt-smoke.md](solutions/menubar-adopt-smoke.md), [codex-responses-smoke.md](solutions/codex-responses-smoke.md) |
 | SDK maintenance | `sdk-versions.md` |
 | Routing audit & hardening | `routing-hardening-plan.md`, `routing-live-validation-2026-07-31.md` |
+| State-aware routing (per-model state, ETA scoring, stickiness) | `state-aware-routing-plan.md` |
 | Developer plans | `dev-docs/` — phased intent docs (e.g. agent singleton hardening) |
 | Architecture & audit | `architecture/` (diagrams, dependency map, findings register) |
 | Closure / release planning | `closure-roadmap-2026-08-03.md` (open items, adversarial PR reviews, merge path) |

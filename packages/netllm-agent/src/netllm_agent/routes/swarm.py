@@ -72,6 +72,17 @@ def register(ctx: RouteContext) -> None:
         gates.require_read_access(request)
         return {"peers": service.swarm.all_peer_urls()}
 
+    @app.get("/netllm/v1/model-state")
+    async def netllm_model_state(request: Request) -> dict[str, Any]:
+        """Every known per-(node, model) state row — local and peer.
+
+        State-aware routing item 1. The heartbeat carries only this node's
+        own rows (no transitive echo); this read route is the mesh-wide
+        view a gateway has assembled, plus router-measured peer RTT.
+        """
+        gates.require_read_access(request)
+        return service.model_state_payload()
+
     @app.get("/netllm/v1/backends")
     async def netllm_backends(request: Request) -> dict[str, Any]:
         gates.require_read_access(request)

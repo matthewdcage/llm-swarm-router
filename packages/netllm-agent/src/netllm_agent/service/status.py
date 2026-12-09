@@ -13,6 +13,7 @@ import logging
 from typing import Any
 
 from netllm_core.capabilities import model_capability
+from netllm_core.models import NODE_HEADER, SERVED_BY_HEADER
 from netllm_core.update import compare_versions, is_version_like, mesh_skew
 from netllm_core.version import get_version
 from netllm_discovery.lan import (
@@ -28,6 +29,8 @@ from netllm_discovery.local import (
     probe_omlx_admin_for_backends,
 )
 from netllm_discovery.swarm import MAX_PEER_ALSO_REACHABLE, MAX_PEER_PROVIDERS
+
+from .engine import SERVED_BY
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +159,17 @@ class StatusMixin:
             "backends": [b.model_dump(mode="json") for b in self.pool.backends],
             "peers": self.swarm.all_peer_urls(),
             "routing_strategy": self.config.routing.default_strategy,
+            # Item 2: advertised for peer_config_warnings drift only;
+            # follow_gateway does NOT adopt it (scoring is per-gateway).
+            "routing_scoring": self.config.routing.scoring,
+            # Items 2-3 (additive): how the ETA scorer has been deciding.
+            # The last decision's breakdown is on /netllm/v1/model-state,
+            # not here — this payload is also the heartbeat.
+            "scoring_stats": {
+                "eta_decisions": self.pool.eta_decisions,
+                "sticky_hits": self.pool.sticky_hits,
+                "sticky_yields": self.pool.sticky_yields,
+            },
             "routed_requests": dict(self.pool.routed_counts),
             "capacity_rejections": dict(self.pool.capacity_rejections),
             "source_requests": dict(self._source_counts),
@@ -183,6 +197,13 @@ class StatusMixin:
             # keys are how a peer learns what this machine serves and where
             # else it answers. Additive: an older peer ignores both.
             "providers": self.local_provider_summary(),
+            # State-aware routing item 1: per-(engine, model) state for this
+            # node's own engines. Additive; an older peer ignores it, and a
+            # receiver distinguishes "key absent" (old sender) from "rows: []".
+            "model_state": self._model_state_wire(),
+            # Item 1b: this machine's hardware (battery state refreshed
+            # every minute). Additive; ~300 bytes.
+            "machine_profile": self.machine_profile_wire(),
             "also_reachable_at": self.own_alternate_urls(),
             # UI-4a. The same addresses, classified and ordered
             # (`netllm_discovery.lan.ADDRESS_KINDS`), so a client can tell a
@@ -235,6 +256,70 @@ class StatusMixin:
             payload["omlx_admin_url"] = omlx_admin
         return payload
 
+    def _node_label(self, backend: Any) -> str:
+        """Machine name for a backend row: this host, a peer's hostname, or
+        the cloud provider."""
+        if backend.id.startswith("peer:"):
+            agent_id = backend.agent_id or backend.id.removeprefix("peer:")
+            peer = self.swarm.peers.get(agent_id)
+            return (peer.hostname if peer is not None else "") or agent_id
+        if backend.cloud_provider:
+            return backend.cloud_provider
+        return self.config.agent.hostname
+
+    def served_by_headers(self) -> dict[str, str]:
+        """``x-netllm-served-by`` (backend row id) and ``x-netllm-node``
+        (machine) for the backend this request's attempt walk used last.
+        Empty when nothing was selected (e.g. the request failed early)."""
+        backend = SERVED_BY.get()
+        if backend is None:
+            return {}
+        node = self._node_label(backend)
+
+        def _ascii(value: str) -> str:
+            return value.encode("ascii", "replace").decode()[:128]
+
+        return {SERVED_BY_HEADER: _ascii(backend.id), NODE_HEADER: _ascii(node)}
+
+    def _model_state_wire(self) -> dict[str, Any]:
+        self.attach_bench_to_state()
+        return self.pool.model_state.to_wire(self.local_state_backend_ids())
+
+    def model_state_payload(self) -> dict[str, Any]:
+        """Mesh-wide model state for ``GET /netllm/v1/model-state``."""
+        self.attach_bench_to_state()
+        store = self.pool.model_state
+        local_ids = self.local_state_backend_ids()
+        hostnames = {
+            f"peer:{p.agent_id}": p.hostname or p.agent_id
+            for p in self.swarm.peers.values()
+        }
+        rows = []
+        for state in sorted(
+            store.all_rows(), key=lambda r: (r.backend_id not in local_ids, r.key)
+        ):
+            row = state.to_wire()
+            row["node"] = (
+                self.config.agent.hostname
+                if state.backend_id in local_ids
+                else hostnames.get(state.backend_id, state.backend_id)
+            )
+            row["scope"] = "local" if state.backend_id in local_ids else "remote"
+            rows.append(row)
+        machines: dict[str, Any] = {
+            self.config.agent.hostname: self.machine_profile_wire()
+        }
+        for p in self.swarm.peers.values():
+            if p.machine_profile:
+                machines[p.hostname or p.agent_id] = p.machine_profile
+        return {
+            "v": 1,
+            "rows": rows,
+            "rtt_ms": {bid: round(ms, 1) for bid, ms in store.rtt_ms.items()},
+            "machines": machines,
+            "last_eta_decision": self.pool.last_eta_decision,
+        }
+
     def peer_config_warnings(self) -> list[str]:
         """Config/version drift between this agent and live peers.
 
@@ -257,6 +342,16 @@ class StatusMixin:
                     f"peer {name} runs strategy '{peer.routing_strategy}' "
                     f"but this agent runs '{my_strategy}' — set both to the "
                     "same value (or 'auto') unless intentional"
+                )
+            if (
+                peer.routing_scoring
+                and peer.routing_scoring != self.config.routing.scoring
+            ):
+                warnings.append(
+                    f"peer {name} runs scoring '{peer.routing_scoring}' but "
+                    f"this agent runs '{self.config.routing.scoring}' — each "
+                    "gateway scores its own picks, so this is legal; set both "
+                    "the same unless you are A/B testing"
                 )
             if coordinator_on:
                 if (
@@ -348,12 +443,22 @@ class StatusMixin:
                 if b.enabled and b.local:
                     self.pool.is_healthy(b, force_refresh=True)
 
-        await asyncio.to_thread(_probe_local)
+        if not self._background_state:
+            # With the background state loop running, health is already
+            # fresh; clients poll /v1/models often and must not pay a
+            # force-probe of every provider each time.
+            await asyncio.to_thread(_probe_local)
         seen: dict[str, dict[str, Any]] = {}
+        nodes: dict[str, set[str]] = {}
+        local_ids: set[str] = set()
         for b in self.pool.backends:
             if not b.enabled:
                 continue
+            node = self._node_label(b)
             for mid in b.health.models:
+                nodes.setdefault(mid, set()).add(node)
+                if b.local and not b.cloud_provider:
+                    local_ids.add(mid)
                 if mid not in seen:
                     seen[mid] = {
                         "id": mid,
@@ -361,6 +466,12 @@ class StatusMixin:
                         "owned_by": b.provider,
                         "capability": model_capability(mid),
                     }
+        # The catalog is mesh-wide; say where each model actually lives so
+        # neither a person nor a client mistakes a relayed model for one
+        # this machine serves ("local" = on this node's own engines).
+        for mid, entry in seen.items():
+            entry["scope"] = "local" if mid in local_ids else "remote"
+            entry["nodes"] = sorted(nodes.get(mid, ()))
         # Surface canonical alias names whose provider-specific IDs exist.
         for canonical, alias_ids in self.config.routing.model_aliases.items():
             if canonical in seen:
