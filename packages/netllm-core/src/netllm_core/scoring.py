@@ -43,7 +43,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from netllm_core.model_state import ModelState
+from netllm_core.model_state import PARALLEL_PRIOR, ModelState
 from netllm_core.models import Backend
 
 __all__ = [
@@ -97,12 +97,9 @@ _REMOTE_BIAS_S: Mapping[str, float] = {
     "local_first": 60.0,
 }
 # Engine parallelism prior when the row declares no max_concurrency.
-# Effective parallelism before anything is learned. Conservative on
-# purpose: a configured or advertised cap (a peer row's max_concurrency = 8)
-# says how many requests may be admitted, not how many run at full speed.
-# Measured live: oMLX on Apple Silicon ran ~1.5–3.5 requests' worth of
-# aggregate throughput, not 8.
-_PARALLEL_PRIOR: Mapping[str, float] = {"vllm": 8.0, "strata": 4.0, "omlx": 2.0}
+# Effective parallelism before anything is learned: see
+# model_state.PARALLEL_PRIOR (shared with the passive fit).
+_PARALLEL_PRIOR: Mapping[str, float] = PARALLEL_PRIOR
 
 
 @dataclass(frozen=True)
