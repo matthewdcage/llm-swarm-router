@@ -83,8 +83,19 @@ _FRESH_ROW_PREFILL_TPS = 2000.0
 # speculative/MTP engines decode far faster per token than long ones (live:
 # a 20-token warm-up read 113 tok/s on an ~80 tok/s engine).
 DECODE_SAMPLE_MIN_TOKENS = 64
+# Effective parallelism by engine before anything is learned. Conservative
+# on purpose: a configured or advertised cap (a peer row's max_concurrency
+# = 8) says how many requests may be admitted, not how many run at full
+# speed. Measured live: oMLX on Apple Silicon ran ~1.5-3.5 requests' worth
+# of aggregate throughput, not 8. Also anchors the joint fit when samples
+# can't separate the single-stream rate from parallelism.
+PARALLEL_PRIOR: dict[str, float] = {"vllm": 8.0, "strata": 4.0, "omlx": 2.0}
 # Joint (single-stream rate, parallelism) fit over this many recent samples.
 FIT_WINDOW = 24
+# Uncontended samples are the only ones that pin the single-stream rate
+# apart from parallelism; keep the latest few past FIT_WINDOW so a long run
+# of bursts can't age them out (until drift resets the window).
+FIT_ANCHORS = 4
 _FIT_GRID_STEP = 0.05
 # Fast adaptation: this many consecutive samples more than DRIFT_RATIO off
 # the pre-drift value (same direction) replace the EWMA with their median,
@@ -676,8 +687,12 @@ def _add_decode_sample(
         # The engine changed (retune, other load): forget the old regime.
         window[:] = window[-(DRIFT_SAMPLES - 1) :]
     window.append((concurrency, rate))
-    del window[:-FIT_WINDOW]
-    decode, parallel = _fit(window)
+    if len(window) > FIT_WINDOW:
+        anchors = [
+            s for s in window[:-FIT_WINDOW] if s[0] <= SINGLE_STREAM_MAX_CONCURRENCY
+        ][-FIT_ANCHORS:]
+        window[:] = anchors + window[-FIT_WINDOW:]
+    decode, parallel = _fit(window, PARALLEL_PRIOR.get(state.engine))
     state.decode_tps = decode
     if parallel is not None:
         state.parallel_eff = parallel
@@ -690,26 +705,35 @@ def _drifted(state: ModelState, concurrency: float, rate: float) -> bool:
     current = state.decode_tps or 0.0
     if current <= 0:
         return False
-    parallel = state.parallel_eff or 1.0
     recent = [*state.fit_window[-(DRIFT_SAMPLES - 1) :], (concurrency, rate)]
     if len(recent) < DRIFT_SAMPLES:
         return False
+    parallel = state.parallel_eff
+    if parallel is None and any(c > SINGLE_STREAM_MAX_CONCURRENCY for c, _ in recent):
+        # A contended rate only implies a single-stream one once P is
+        # known. Assuming P = 1 made the first contended run look like a
+        # 3x speedup and dropped the one uncontended sample that pinned r1.
+        return False
+    parallel = parallel or 1.0
     implied = [r * max(1.0, c / parallel) for c, r in recent]
     return all(v > current * DRIFT_RATIO for v in implied) or all(
         v * DRIFT_RATIO < current for v in implied
     )
 
 
-def _fit(window: list[tuple[float, float]]) -> tuple[float, float | None]:
+def _fit(
+    window: list[tuple[float, float]], prior: float | None = None
+) -> tuple[float, float | None]:
     """Fit ``rate = r1 · min(1, P / c)`` to (c, rate) samples (log space).
 
     Returns ``(r1, P)``; ``P`` is None when no sample was contended (no
     information about parallelism). P is searched on [1, max c]: it can't
     exceed the concurrency it was learned from. When the samples can't
     separate r1 from P (every sample above P, so only the aggregate r1·P is
-    identifiable), the tie is broken at the geometric middle of the
-    indistinguishable range: the aggregate, which is what bursts are
-    scored on, is right either way.
+    identifiable), the tie is broken at ``prior`` (the engine's
+    parallelism prior) clamped into the indistinguishable range, else at
+    its geometric middle: the aggregate, which is what bursts are scored
+    on, is right either way.
     """
     logs = [(c, math.log(r)) for c, r in window if r > 0]
     if not logs:
@@ -728,6 +752,9 @@ def _fit(window: list[tuple[float, float]]) -> tuple[float, float | None]:
     best = min(r for r, _, _ in results)
     tied = [(p, lr1) for r, p, lr1 in results if r <= best + 1e-9 + 1e-6 * best]
     lo, hi = tied[0][0], tied[-1][0]
-    target = math.sqrt(lo * hi)
+    # Indistinguishable: the engine prior when it falls in the range (the
+    # best guess there is), else the range's geometric middle. The
+    # aggregate r1*P, which bursts are scored on, is the same either way.
+    target = min(hi, max(lo, prior)) if prior else math.sqrt(lo * hi)
     p, log_r1 = min(tied, key=lambda t: abs(math.log(t[0] / target)))
     return math.exp(log_r1), p
