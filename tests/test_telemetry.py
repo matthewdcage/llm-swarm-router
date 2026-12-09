@@ -769,7 +769,7 @@ def test_accounting_no_longer_scales_latency_by_a_constant() -> None:
 
 
 class _StubAdapter:
-    """The five SurfaceAdapter members StreamSession._pump actually touches."""
+    """The six SurfaceAdapter members StreamSession._pump actually touches."""
 
     log_label = "chat"
 
@@ -791,6 +791,10 @@ class _StubAdapter:
     @staticmethod
     def mid_stream_error_frame(exc: Exception) -> list[str]:
         return []
+
+    @staticmethod
+    def is_stream_terminator(chunk: str) -> bool:
+        return chunk.strip() == "data: [DONE]"
 
 
 @pytest.mark.asyncio
