@@ -8,13 +8,13 @@ Release DMGs are **Developer ID signed and notarized** when GitHub Actions secre
 
 - **App ID / bundle ID:** `com.netllm.mac` (must match `apps/netllm-mac/Scripts/build.sh`).
 - **Signing org and notary credentials must match:** `APPLE_ID`, `APPLE_TEAM_ID`, and the Developer ID certificate used for `codesign` must belong to the same Apple Developer team. Xcode showing valid certs does **not** mean the Program License Agreement is accepted — expired agreements yield HTTP **403** from notary until accepted at [developer.apple.com](https://developer.apple.com) or App Store Connect **Agreements**.
-- **Multiple Developer ID certs in Keychain:** `local-notarized-dmg.sh` picks the **first** `Developer ID Application` identity from `security find-identity` and exports it as `CODESIGN_IDENTITY`, which can override a value you set in the shell. When more than one cert exists, export explicitly before running:
+- **Multiple Developer ID certs in Keychain:** `local-notarized-dmg.sh` signs with an exported `CODESIGN_IDENTITY` when set; otherwise it picks the `Developer ID Application` identity whose team matches `APPLE_TEAM_ID`, falling back to the first one. To pin it explicitly:
 
 ```bash
 export CODESIGN_IDENTITY="Developer ID Application: Your Org (TEAMID)"
 ```
 
-- **Maintainer local run:** `set -a && source .env && set +a` then `packaging/scripts/local-notarized-dmg.sh` (see [packaging/AGENTS.md](../packaging/AGENTS.md)). CI uses GitHub secrets (`MACOS_CERTIFICATE_P12`, etc.) per table below.
+- **Maintainer local run:** `set -a && source .env && set +a` then `packaging/scripts/local-notarized-dmg.sh` — writes `dist/llm-swarm-router.dmg` + `.sha256` sidecar, the asset names the in-app updater expects (see [packaging/AGENTS.md](../packaging/AGENTS.md)). CI uses GitHub secrets (`MACOS_CERTIFICATE_P12`, etc.) per table below.
 
 ## One-time setup
 
