@@ -10,16 +10,20 @@ Download from [GitHub Releases](https://github.com/matthewdcage/llm-swarm-router
 
 | Asset | Install |
 |-------|---------|
-| `netllm_*_amd64.deb` | `sudo dpkg -i netllm_*_amd64.deb` |
-| `netllm-*.rpm` | `sudo rpm -Uvh netllm-*.rpm` |
+| `netllm_*_amd64.deb` | `sudo apt install ./netllm_*_amd64.deb` |
+| `netllm-*.rpm` | `sudo dnf install ./netllm-*.rpm` |
 
 Example (replace version as needed):
 
 ```bash
-sudo dpkg -i netllm_0.2.3.5_amd64.deb
+sudo apt install ./netllm_0.5.3.0_amd64.deb
 # or
-sudo rpm -Uvh netllm-0.2.3.5-1.x86_64.rpm
+sudo dnf install ./netllm-0.5.3.0-1.x86_64.rpm
 ```
+
+The packages carry their own Python under `/usr/lib/netllm/python`, so no system Python is needed. They install on any x86_64 glibc distro (tested on Ubuntu 22.04/24.04, Debian 12, Fedora 41 and Rocky 9). Packages up to **v0.5.2.0** were broken: `netllm` failed with `required file not found` or `bad interpreter`, because the launcher named the CI build machine's path. Installing a newer package over one of those upgrades it in place.
+
+**Updates:** the dashboard's Preferences page (and `GET /netllm/v1/update/check`) shows when a newer release exists and links the right package for this machine (.deb where `dpkg` is present, otherwise .rpm), its SHA256, and the install command. Download it, then run that command and `systemctl --user restart netllm`.
 
 Create config and enable the agent:
 
