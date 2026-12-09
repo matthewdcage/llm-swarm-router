@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Build an .rpm package for netllm (Linux x86_64).
+#
+# The package tree (bundled CPython + netllm + launcher + unit) is produced by
+# write-linux-tree.sh, the same as the .deb; rpmbuild only wraps it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -10,23 +13,14 @@ RPM_VERSION="$(netllm_rpm_version "$VERSION")"
 RELEASE="${NETLLM_RPM_RELEASE:-1}"
 STAGE="${ROOT}/packaging/linux/rpm-stage"
 TOPDIR="${STAGE}/rpmbuild"
+PKGROOT="${STAGE}/root"
 
 rm -rf "${STAGE}"
-mkdir -p "${TOPDIR}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+mkdir -p "${TOPDIR}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "${PKGROOT}"
 
-SRCROOT="${STAGE}/netllm-${RPM_VERSION}"
-mkdir -p "${SRCROOT}"
-rsync -a \
-  --exclude=.git \
-  --exclude=dist \
-  --exclude=packaging/linux/stage \
-  --exclude=packaging/linux/rpm-stage \
-  --exclude=packaging/windows/stage \
-  --exclude=.venv \
-  "${ROOT}/" "${SRCROOT}/"
+bash "${ROOT}/packaging/linux/write-linux-tree.sh" "${PKGROOT}"
 
-tar -czf "${TOPDIR}/SOURCES/netllm-${RPM_VERSION}.tar.gz" \
-  -C "${STAGE}" "netllm-${RPM_VERSION}"
+tar -czf "${TOPDIR}/SOURCES/netllm-root-${RPM_VERSION}.tar.gz" -C "${PKGROOT}" usr
 
 sed "s/@VERSION@/${RPM_VERSION}/g; s/@RELEASE@/${RELEASE}/g" \
   "${ROOT}/packaging/linux/netllm.spec.in" >"${TOPDIR}/SPECS/netllm.spec"
