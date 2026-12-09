@@ -680,9 +680,11 @@ def test_local_spillover_remote_only_uses_least_loaded(_mock: object) -> None:
     assert selected.base_url == "http://192.168.1.12:11400/v1"
 
 
-def test_merge_backends_adds_own_hops_to_peer_rows() -> None:
-    """Peer rows are rebuilt from heartbeats every refresh; our active
-    forwards must survive the rebuild and stale peer load must not stick."""
+def test_merge_backends_floors_peer_rows_at_own_hops() -> None:
+    """Peer rows are rebuilt from heartbeats every refresh. The reported load
+    already counts our forwarded requests (the peer's agent acquires its own
+    backend for them), so our active hops are a floor, not an addition, and
+    stale peer load must not stick."""
     pool = RouterPool()
     peer = Backend(
         id="peer:remote",
@@ -705,12 +707,16 @@ def test_merge_backends_adds_own_hops_to_peer_rows() -> None:
             in_flight=reported,
         )
 
-    # Heartbeat reports 1 busy slot; our 2 active hops are added on top.
+    # Heartbeat lags and reports 1 busy slot; our 2 active hops are the floor.
     pool.merge_backends([fresh_row(1)])
-    assert pool.backends[0].in_flight == 3
+    assert pool.backends[0].in_flight == 2
+    # It reports ours plus 2 of someone else's: that load shows.
+    pool.merge_backends([fresh_row(4)])
+    assert pool.backends[0].in_flight == 4
     # Hops complete; the next heartbeat-reported value stands alone (no ratchet).
-    pool.release(pool.backends[0])
-    pool.release(pool.backends[0])
+    pool.release(peer)  # requests hold the row they started on
+    pool.release(peer)
+    assert pool.backends[0].in_flight == 2  # the rebuilt row tracks them
     pool.merge_backends([fresh_row(0)])
     assert pool.backends[0].in_flight == 0
 
