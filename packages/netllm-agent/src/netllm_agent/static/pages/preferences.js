@@ -266,7 +266,12 @@ function prefsUpdatesSection(root) {
         )
       );
       detail.appendChild(row);
-    } else if (info.download_url) {
+    }
+    // The .deb/.rpm hints are `sudo apt install ./<file>` — they need the file.
+    // This used to be `else if`, so a package hint hid the only link to the
+    // package it names. Homebrew and source hints carry no asset, so asset_name
+    // gates the button rather than the hint's absence.
+    if (info.download_url && (info.asset_name || !info.upgrade_hint)) {
       const dl = el("a", "btn");
       // Same untrusted update payload as release_notes_url — validate the
       // scheme before it reaches href.
