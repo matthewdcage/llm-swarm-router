@@ -35,10 +35,14 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
+from netllm_core.usage_signals import UsageSignals
+
 __all__ = [
     "EWMA_ALPHA",
     "MAX_MODEL_STATE_ROWS",
     "MODEL_STATE_WIRE_VERSION",
+    "OVERHEAD_MAX_ESTIMATE",
+    "PREFILL_SAMPLE_MIN_TOKENS",
     "ModelState",
     "ModelStateStore",
     "best_row_per_model",
@@ -51,9 +55,7 @@ MODEL_STATE_WIRE_VERSION = 1
 MAX_MODEL_STATE_ROWS = 64
 # Same smoothing constant as Backend.latency_ema_ms (pool.mark_success).
 EWMA_ALPHA = 0.2
-# Passive samples shorter than this are dominated by timer noise; a 2-token
-# completion cannot tell you a decode rate.
-_MIN_TOKENS_FOR_RATE = 8
+# Passive samples shorter than this are dominated by timer noise.
 _MIN_SECONDS_FOR_RATE = 0.02
 # Mean concurrency (requests in flight on the backend, time-averaged over a
 # request's lifetime) at or under which a sample counts as single-stream.
@@ -83,6 +85,20 @@ _FRESH_ROW_PREFILL_TPS = 2000.0
 # speculative/MTP engines decode far faster per token than long ones (live:
 # a 20-token warm-up read 113 tok/s on an ~80 tok/s engine).
 DECODE_SAMPLE_MIN_TOKENS = 64
+# Prefill samples need this many *uncached* prompt tokens: a fixed
+# per-request cost (~0.1–0.2 s) dominates short prefills, so 50 tokens in
+# 0.2 s reads as 250 pp/s on a 1,500 pp/s engine. With an engine-reported
+# cached prefix most requests prefill only the newest message, and those
+# samples would otherwise drag the rate down.
+PREFILL_SAMPLE_MIN_TOKENS = 256
+# An engine-reported load shorter than this is not a load worth a cold
+# penalty (some engines report a few ms for "already resident").
+_REPORTED_LOAD_MIN_S = 0.5
+# Hidden prompt overhead (engine prompt_tokens minus the router's estimate)
+# is learned only while the estimate is at most this large: past it, the
+# chars/4 estimator's own error (±15 %) is as large as a typical hidden
+# system prompt and would be learned as one.
+OVERHEAD_MAX_ESTIMATE = 8192
 # Joint (single-stream rate, parallelism) fit over this many recent samples.
 FIT_WINDOW = 24
 _FIT_GRID_STEP = 0.05
@@ -100,6 +116,8 @@ _PASSIVE_FIELDS = (
     "ttft_ms",
     "load_s",
     "parallel_eff",
+    "prompt_overhead",
+    "prompt_overhead_uncached",
 )
 
 _INT_FIELDS = (
@@ -109,6 +127,8 @@ _INT_FIELDS = (
     "gpu_free_mb",
     "samples",
     "output_tokens_ewma",
+    "prompt_overhead",
+    "prompt_overhead_uncached",
 )
 _FLOAT_FIELDS = (
     "prefill_tps",
@@ -153,7 +173,18 @@ class ModelState:
     # Single-stream rates: only samples taken without contention feed these.
     ttft_ms: float | None = None
     load_s: float | None = None
+    # Expected generated tokens (reasoning included: it is decoded too)
+    # when the reply is not cut off by max_tokens. Truncated replies are a
+    # lower bound, so they can raise this but never lower it.
     output_tokens_ewma: int | None = None
+    # Hidden prompt the engine adds to every request (a system prompt or
+    # template from its own per-model settings): EWMA of engine
+    # prompt_tokens minus the router's payload estimate. Live oMLX: 3.3k and
+    # 9.7k tokens on a ~10-token request. Counts toward context fit.
+    prompt_overhead: int | None = None
+    # The part of that overhead the engine actually prefills (not served
+    # from its prefix cache): what it adds to a request's prefill time.
+    prompt_overhead_uncached: int | None = None
     # Learned effective parallelism: how many requests this engine really
     # serves at once for this model (aggregate throughput / single-stream).
     # The configured max_concurrency is only a ceiling on it.
@@ -348,6 +379,9 @@ class ModelStateStore:
         completion_tokens: int = 0,
         engine: str = "",
         concurrency: float = 1.0,
+        usage: UsageSignals | None = None,
+        estimated_prompt_tokens: int | None = None,
+        max_tokens: int | None = None,
     ) -> ModelState:
         """Fold one proxied response into the passive EWMAs.
 
@@ -357,10 +391,20 @@ class ModelStateStore:
         instead, so sharing slowdowns are counted once (by the scorer's
         load model), not baked into the per-request speed as well.
 
-        A cold load (TTFT far beyond what prefill explains on a row not
-        known to be loaded) is recorded into ``load_s`` and kept out of
-        every speed EWMA.
+        ``usage`` carries what the engine itself measured (load time,
+        engine-side TTFT and rates, cached prefix, reasoning tokens). Exact
+        signals win over wall-clock guesses: a reported load is the load
+        (the cold-load heuristic is skipped and the load is subtracted
+        before any TTFT sample), and engine rates replace timing-derived
+        ones. Without them a cold load (TTFT far beyond what prefill
+        explains on a row not known to be loaded) is guessed, recorded into
+        ``load_s`` and kept out of every speed EWMA.
+
+        ``estimated_prompt_tokens`` is the router's own estimate for the
+        same request: the gap to the engine's ``prompt_tokens`` is the
+        engine's hidden prompt overhead.
         """
+        usage = usage or UsageSignals()
         with self._lock:
             state = self._rows.get((backend_id, model))
             if state is None:
@@ -370,24 +414,63 @@ class ModelStateStore:
                 state.engine = engine
             latency_s = max(0.0, float(latency_s))
             concurrency = max(1.0, float(concurrency or 1.0))
-            load_s = _cold_load_s(state, ttft_s, prompt_tokens)
+            prompt_total = max(0, usage.prompt_tokens_total or prompt_tokens)
+            cached = (
+                min(usage.cached_tokens, prompt_total)
+                if usage.cached_tokens is not None
+                else None
+            )
+            uncached_prompt = prompt_total - (cached or 0)
+
+            if usage.load_s is not None:
+                # Exact: the engine says whether (and how long) it loaded.
+                loaded_s = usage.load_s
+                load_s = loaded_s if loaded_s >= _REPORTED_LOAD_MIN_S else None
+                first_token_s = usage.ttft_s
+                if first_token_s is None and ttft_s is not None:
+                    first_token_s = max(0.0, ttft_s - loaded_s)
+                usable = True
+            else:
+                loaded_s = 0.0
+                load_s = _cold_load_s(state, ttft_s, uncached_prompt)
+                first_token_s = usage.ttft_s if usage.ttft_s is not None else ttft_s
+                # A guessed load leaves TTFT unexplained: keep it out of
+                # every speed.
+                usable = load_s is None
             if load_s is not None:
                 state.load_s = _ewma(state.load_s, load_s)
-            else:
+            if usable:
                 if concurrency <= SINGLE_STREAM_MAX_CONCURRENCY:
-                    _fold_first_token(state, ttft_s, prompt_tokens)
-                _add_decode_sample(
-                    state,
-                    latency_s,
-                    ttft_s,
-                    prompt_tokens,
-                    completion_tokens,
-                    concurrency,
-                )
-            if completion_tokens > 0:
-                state.output_tokens_ewma = int(
-                    round(_ewma(state.output_tokens_ewma, float(completion_tokens)))
-                )
+                    _fold_first_token(
+                        state,
+                        first_token_s,
+                        uncached_prompt,
+                        # An engine rate over a partly cached prompt may
+                        # count the cached tokens; only trust it when
+                        # nothing was cached.
+                        usage.prefill_tps if not cached else None,
+                    )
+                rate = usage.decode_tps
+                if rate is None:
+                    rate = _wall_decode_rate(
+                        latency_s - loaded_s,
+                        None if ttft_s is None else max(0.0, ttft_s - loaded_s),
+                        usage.ttft_s,
+                        prompt_total,
+                        completion_tokens,
+                    )
+                _add_decode_sample(state, rate, completion_tokens, concurrency)
+            _fold_prompt_overhead(
+                state,
+                prompt_total,
+                estimated_prompt_tokens,
+                cached,
+                # A load that also emptied the prefix cache. oMLX's paged
+                # SSD cache can survive one (live Mac mini: 3,322 cached on
+                # the call that loaded); the MBP's did not (0 cached).
+                cache_cold=load_s is not None and not cached,
+            )
+            _fold_output_tokens(state, completion_tokens, usage, max_tokens)
             # A request that succeeded proves the model is installed, and (at
             # least for now) resident.
             state.installed = True
@@ -632,22 +715,59 @@ def _cold_load_s(
 
 
 def _fold_first_token(
-    state: ModelState, ttft_s: float | None, prompt_tokens: int
+    state: ModelState,
+    ttft_s: float | None,
+    uncached_prompt: int,
+    reported_prefill_tps: float | None = None,
 ) -> None:
     """TTFT / prefill from a single-stream sample (under contention TTFT
-    includes queueing, so those samples never feed these)."""
+    includes queueing, so those samples never feed these).
+
+    ``uncached_prompt`` is what the engine actually had to prefill: the
+    prompt minus any prefix it served from cache.
+    """
     if ttft_s is None or ttft_s < 0:
         return
     _fold(state, "ttft_ms", ttft_s * 1000.0)
-    if prompt_tokens >= _MIN_TOKENS_FOR_RATE and ttft_s > _MIN_SECONDS_FOR_RATE:
-        _fold(state, "prefill_tps", prompt_tokens / ttft_s)
+    if uncached_prompt < PREFILL_SAMPLE_MIN_TOKENS:
+        return
+    if reported_prefill_tps:
+        _fold(state, "prefill_tps", reported_prefill_tps)
+    elif ttft_s > _MIN_SECONDS_FOR_RATE:
+        _fold(state, "prefill_tps", uncached_prompt / ttft_s)
+
+
+def _wall_decode_rate(
+    latency_s: float,
+    ttft_s: float | None,
+    engine_ttft_s: float | None,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> float | None:
+    """Per-request decode tok/s from wall-clock timing, load excluded.
+
+    Streaming: everything after the first token. Non-streaming: total
+    latency minus the engine's TTFT when it reports one, else total latency
+    only when the prompt can't dominate it.
+    """
+    if completion_tokens <= 0:
+        return None
+    if ttft_s is not None and ttft_s >= 0:
+        gen_s = latency_s - ttft_s
+    elif engine_ttft_s is not None:
+        gen_s = latency_s - engine_ttft_s
+    elif prompt_tokens <= completion_tokens:
+        gen_s = latency_s
+    else:
+        return None
+    if gen_s <= _MIN_SECONDS_FOR_RATE:
+        return None
+    return completion_tokens / gen_s
 
 
 def _add_decode_sample(
     state: ModelState,
-    latency_s: float,
-    ttft_s: float | None,
-    prompt_tokens: int,
+    rate: float | None,
     completion_tokens: int,
     concurrency: float,
 ) -> None:
@@ -657,20 +777,14 @@ def _add_decode_sample(
     there may be no uncontended sample at all (live: every burst request
     ran at mean in-flight > 1.25, so a single 20-token warm-up froze the
     single-stream rate and parallel_eff came out 6.4 / 5.7 against a real
-    ~1.6 / ~3.5). The fit uses every sample instead (:func:`_fit`).
+    ~1.6 / ~3.5). The fit uses every sample instead (:func:`_fit`). An
+    engine-reported per-request rate is still a contended sample when the
+    request shared the engine: it feeds the same fit, just more precisely.
     """
     if completion_tokens < DECODE_SAMPLE_MIN_TOKENS:
         return
-    if ttft_s is not None and ttft_s >= 0:
-        gen_s = latency_s - ttft_s
-    elif prompt_tokens <= completion_tokens:
-        # Non-streaming: total latency, only when the prompt can't dominate.
-        gen_s = latency_s
-    else:
+    if rate is None or rate <= 0:
         return
-    if gen_s <= _MIN_SECONDS_FOR_RATE:
-        return
-    rate = completion_tokens / gen_s
     window = state.fit_window
     if state.decode_tps and _drifted(state, concurrency, rate):
         # The engine changed (retune, other load): forget the old regime.
@@ -681,6 +795,79 @@ def _add_decode_sample(
     state.decode_tps = decode
     if parallel is not None:
         state.parallel_eff = parallel
+
+
+def _ewma_tokens(prev: int | None, sample: float) -> int:
+    """EWMA for token counts, where 0 is a real value (not "unknown")."""
+    if prev is None:
+        return int(round(sample))
+    return int(round((1 - EWMA_ALPHA) * prev + EWMA_ALPHA * sample))
+
+
+def _fold_prompt_overhead(
+    state: ModelState,
+    prompt_total: int,
+    estimated: int | None,
+    cached: int | None,
+    *,
+    cache_cold: bool,
+) -> None:
+    """Learn the engine's hidden prompt from (engine count − estimate).
+
+    The hidden prompt sits at the front of the rendered prompt, so the
+    cached part of it is ``min(cached, overhead)``. A load that emptied the
+    prefix cache says nothing about the steady-state uncached overhead
+    (live MBP: 0 of 9,663 cached on the first call after an 8.4 s load,
+    9,659 on the next), so that sample only updates the total.
+    """
+    if estimated is None or prompt_total <= 0 or estimated > OVERHEAD_MAX_ESTIMATE:
+        return
+    overhead = max(0, prompt_total - max(0, estimated))
+    state.prompt_overhead = _ewma_tokens(state.prompt_overhead, overhead)
+    if cache_cold:
+        return
+    uncached = overhead if cached is None else max(0, overhead - cached)
+    state.prompt_overhead_uncached = _ewma_tokens(
+        state.prompt_overhead_uncached, uncached
+    )
+
+
+def _fold_output_tokens(
+    state: ModelState,
+    completion_tokens: int,
+    usage: UsageSignals,
+    max_tokens: int | None,
+) -> None:
+    """Expected output length, reasoning included.
+
+    A reply cut off by max_tokens (finish_reason "length", completion at
+    the cap, or a thinking model that spent every token reasoning: live,
+    20 of 20 completion tokens were reasoning) only says the model wanted
+    *at least* that many: it may raise the EWMA, never lower it. Otherwise
+    a client that probes with max_tokens=20 would teach the scorer that
+    this model answers in 20 tokens.
+    """
+    generated = completion_tokens
+    reasoning = usage.reasoning_tokens or 0
+    if reasoning > completion_tokens:
+        # Engines that count reasoning apart from completion_tokens.
+        generated = completion_tokens + reasoning
+    if generated <= 0:
+        return
+    truncated = bool(usage.truncated) or (
+        bool(max_tokens) and completion_tokens >= (max_tokens or 0)
+    )
+    if reasoning and reasoning >= generated:
+        truncated = True
+    if truncated and (
+        state.output_tokens_ewma is None or generated <= state.output_tokens_ewma
+    ):
+        # A lower bound below what we expect (or with nothing to compare
+        # to: the scorer's default prior stays) teaches nothing.
+        return
+    state.output_tokens_ewma = int(
+        round(_ewma(state.output_tokens_ewma, float(generated)))
+    )
 
 
 def _drifted(state: ModelState, concurrency: float, rate: float) -> bool:

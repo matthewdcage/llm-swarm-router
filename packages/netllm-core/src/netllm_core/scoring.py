@@ -8,7 +8,10 @@ first::
     eta_s = rtt_s                       # 0 for local rows
           + queue_wait_s                # ahead / parallel × service_s
           + cold_penalty_s              # load time if the model is unloaded
-          + prompt_tokens / prefill_tps # minus the cached prefix (item 3)
+          + uncached_prompt / prefill_tps
+                                        # payload estimate + the engine's
+                                        # uncached hidden prompt, minus the
+                                        # cached prefix (item 3)
           + expected_output / decode_tps
           + bias_s                      # strategy preset (remote bias)
           + substitute_penalty_s        # pool-overflow substitutes only
@@ -57,6 +60,7 @@ __all__ = [
     "effective_parallel",
     "estimate_request",
     "filter_fit",
+    "prompt_overhead",
     "remote_bias_s",
     "resolve_speeds",
     "candidate_load",
@@ -110,6 +114,11 @@ class RequestEstimate:
     # Item 3: tokens the sticky node is expected to have cached already.
     cached_prefix_tokens: int = 0
     session_key: str = ""
+    # True when cached_prefix_tokens is the engine's own count from this
+    # conversation's previous turn on the sticky node (engine tokens, hidden
+    # prompt included) rather than the router's chars/4 guess of the
+    # earlier messages.
+    cached_prefix_measured: bool = False
 
 
 # Chat-template framing per message (role markers, separators), in chars.
@@ -292,6 +301,19 @@ def _fits(cand: ScoreCandidate, need_tokens: int) -> bool:
     return not ctx or max(ctx) * FIT_TOLERANCE >= need_tokens
 
 
+def prompt_overhead(state: ModelState | None) -> tuple[int, int]:
+    """``(total, uncached)`` hidden prompt tokens this engine adds.
+
+    Uncached falls back to the total until the engine has shown how much of
+    it its prefix cache serves.
+    """
+    if state is None or not state.prompt_overhead:
+        return 0, 0
+    total = state.prompt_overhead
+    uncached = state.prompt_overhead_uncached
+    return total, total if uncached is None else min(total, uncached)
+
+
 def _installed(cand: ScoreCandidate) -> bool:
     # Rows exist only for models that were probed loaded or served, so a
     # missing row is not evidence of absence (the catalog decided
@@ -309,7 +331,13 @@ def filter_fit(
     """
     all_states = [s for c in candidates for s in c.states]
     need = estimate.prompt_tokens + expected_output(all_states, estimate.max_tokens)
-    kept = [c for c in candidates if _installed(c) and _fits(c, need)]
+    # The engine's hidden prompt occupies context too (live: oMLX added
+    # 9.7k tokens to a 10-token request).
+    kept = [
+        c
+        for c in candidates
+        if _installed(c) and _fits(c, need + prompt_overhead(_best_state(c))[0])
+    ]
     return kept or list(candidates)
 
 
@@ -389,7 +417,10 @@ def score_candidates(
     if not candidates:
         return []
     speeds = {
-        id(c): resolve_speeds(_best_state(c), estimate.prompt_tokens)
+        id(c): resolve_speeds(
+            _best_state(c),
+            estimate.prompt_tokens + prompt_overhead(_best_state(c))[1],
+        )
         for c in candidates
     }
     known_prefill = [s.prefill_tps for s in speeds.values() if s.prefill_tps]
@@ -408,18 +439,33 @@ def score_candidates(
         decode_tps = sp.decode_tps or median_decode or DECODE_PRIOR_TPS
         if not sp.prefill_tps or not sp.decode_tps:
             source += "+median" if (median_prefill or median_decode) else "+prior"
-        prompt = estimate.prompt_tokens
+        state = _best_state(cand)
+        overhead, overhead_uncached = prompt_overhead(state)
+        cold = state is not None and state.loaded is False
+        # What a request without this conversation's cache prefills: the
+        # payload plus the hidden prompt the engine doesn't serve from cache
+        # (all of it right after a load, when the cache is empty).
+        full_prompt = estimate.prompt_tokens + (overhead if cold else overhead_uncached)
+        prompt = full_prompt
         if sticky_id is not None and cand.backend.id == sticky_id:
             # Affinity is a bonus inside the score, not a pin: only this
             # request's own prefill shrinks.
-            prompt = max(0, prompt - estimate.cached_prefix_tokens)
+            if estimate.cached_prefix_measured:
+                # Engine tokens: the previous turn's whole prompt, hidden
+                # prompt included, is what the engine holds.
+                prompt = max(
+                    0,
+                    estimate.prompt_tokens + overhead - estimate.cached_prefix_tokens,
+                )
+            else:
+                prompt = max(0, full_prompt - estimate.cached_prefix_tokens)
         prefill_s = prompt / prefill_tps
         decode_s = out_tokens / decode_tps
         # Requests queued ahead do not share this conversation's cache, so
         # each one is costed at a full prefill — otherwise a big cached
         # discount would make a deep queue look cheap and pile work on the
         # sticky machine.
-        full_service_s = estimate.prompt_tokens / prefill_tps + decode_s
+        full_service_s = full_prompt / prefill_tps + decode_s
         own_s = prefill_s + decode_s
         # Contention, counted once: speeds are single-stream rates and the
         # backlog shares the engine's effective parallel slots.
@@ -429,10 +475,9 @@ def score_candidates(
             )
             - own_s
         )
-        state = _best_state(cand)
 
         cold_s = 0.0
-        if state is not None and state.loaded is False:
+        if cold:
             cold_s = sp.load_s or COLD_LOAD_PRIOR_S
         rtt_s = 0.0 if cand.backend.local else max(0.0, cand.rtt_ms) / 1000.0
         bias_s = bias if not cand.backend.local else 0.0
