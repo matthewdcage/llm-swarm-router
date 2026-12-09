@@ -113,9 +113,14 @@ class ProfilesMixin:
             if backend is None or state.backend_id not in local:
                 continue
             engine, _ = self._engine_for(backend, state.model)
-            prof = self.profiles.current(
-                engine, state.model, self.fingerprint_for(backend, state.model)
+            fingerprint = self.fingerprint_for(backend, state.model)
+            # Settings changed (engine retuned): the passive EWMAs describe
+            # the old settings, so they start over. The fingerprint rides
+            # the heartbeat row, so peers forwarding here reset too.
+            self.pool.model_state.note_settings(
+                state.backend_id, state.model, fingerprint[:16]
             )
+            prof = self.profiles.current(engine, state.model, fingerprint)
             state.bench = prof.to_bench_wire() if prof is not None else None
 
     # -- benchmark -------------------------------------------------------

@@ -54,6 +54,7 @@ __all__ = [
     "ScoreCandidate",
     "ScoredCandidate",
     "RequestEstimate",
+    "effective_parallel",
     "estimate_request",
     "filter_fit",
     "remote_bias_s",
@@ -92,7 +93,12 @@ _REMOTE_BIAS_S: Mapping[str, float] = {
     "local_first": 60.0,
 }
 # Engine parallelism prior when the row declares no max_concurrency.
-_PARALLEL_PRIOR: Mapping[str, int] = {"vllm": 8, "strata": 4}
+# Effective parallelism before anything is learned. Conservative on
+# purpose: a configured or advertised cap (a peer row's max_concurrency = 8)
+# says how many requests may be admitted, not how many run at full speed.
+# Measured live: oMLX on Apple Silicon ran ~1.5–3.5 requests' worth of
+# aggregate throughput, not 8.
+_PARALLEL_PRIOR: Mapping[str, float] = {"vllm": 8.0, "strata": 4.0, "omlx": 2.0}
 
 
 @dataclass(frozen=True)
@@ -311,19 +317,46 @@ def remote_bias_s(strategy: str) -> float:
     return _REMOTE_BIAS_S.get(strategy, 0.0)
 
 
-def _parallel(backend: Backend) -> int:
-    if backend.max_concurrency > 0:
-        return backend.max_concurrency
-    return _PARALLEL_PRIOR.get(backend.provider, 1)
+def effective_parallel(cand: ScoreCandidate) -> float:
+    """Requests this candidate really serves at once for this model.
+
+    Learned ``parallel_eff`` (passive samples under contention) first, else
+    the engine prior; the configured/advertised ``max_concurrency`` is only
+    a ceiling, never the estimate.
+    """
+    state = _best_state(cand)
+    learned = state.parallel_eff if state is not None else None
+    if learned and learned > 0:
+        parallel = learned
+    else:
+        engine = (state.engine if state is not None else "") or cand.backend.provider
+        parallel = _PARALLEL_PRIOR.get(engine, 1.0)
+    if cand.backend.max_concurrency > 0:
+        parallel = min(parallel, float(cand.backend.max_concurrency))
+    return max(1.0, parallel)
+
+
+def _ahead(cand: ScoreCandidate) -> int:
+    """Requests ahead of a new one (engine queue when known, else the
+    router's own in-flight count)."""
+    state = _best_state(cand)
+    engine_queue = state.queue_depth if state is not None else None
+    return max(engine_queue or 0, cand.backend.in_flight)
 
 
 def candidate_load(cand: ScoreCandidate) -> float:
-    """Work ahead of a new request, in parallel slots (engine queue when
-    known, else the router's own in-flight count)."""
-    state = _best_state(cand)
-    engine_queue = state.queue_depth if state is not None else None
-    ahead = max(engine_queue or 0, cand.backend.in_flight)
-    return ahead / _parallel(cand.backend)
+    """Work ahead of a new request, in effective parallel slots."""
+    return _ahead(cand) / effective_parallel(cand)
+
+
+def shared_service_s(
+    ahead: int, own_s: float, other_s: float, parallel: float
+) -> float:
+    """Time to finish a request of ``own_s`` single-stream seconds behind
+    ``ahead`` requests of ``other_s`` each, on ``parallel`` effective slots
+    (processor sharing): alone while the work fits the slots, else the
+    engine's whole backlog drains at ``parallel``× single-stream speed."""
+    return max(own_s, (ahead * other_s + own_s) / max(1.0, parallel))
 
 
 def sticky_eligible(cand: ScoreCandidate, candidates: Sequence[ScoreCandidate]) -> bool:
@@ -341,7 +374,7 @@ def sticky_eligible(cand: ScoreCandidate, candidates: Sequence[ScoreCandidate]) 
         return False
     total = sum(candidate_load(c) for c in candidates) + 1.0
     bound = math.ceil(STICKY_LOAD_FACTOR * total / max(1, len(candidates)))
-    after = candidate_load(cand) + 1.0 / _parallel(cand.backend)
+    after = candidate_load(cand) + 1.0 / effective_parallel(cand)
     return after <= max(1, bound)
 
 
@@ -387,8 +420,15 @@ def score_candidates(
         # discount would make a deep queue look cheap and pile work on the
         # sticky machine.
         full_service_s = estimate.prompt_tokens / prefill_tps + decode_s
-
-        queue_s = candidate_load(cand) * full_service_s
+        own_s = prefill_s + decode_s
+        # Contention, counted once: speeds are single-stream rates and the
+        # backlog shares the engine's effective parallel slots.
+        queue_s = (
+            shared_service_s(
+                _ahead(cand), own_s, full_service_s, effective_parallel(cand)
+            )
+            - own_s
+        )
         state = _best_state(cand)
 
         cold_s = 0.0
