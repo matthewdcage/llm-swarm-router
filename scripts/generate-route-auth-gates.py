@@ -92,6 +92,16 @@ POST_BASELINE_ROUTES: tuple[dict[str, object], ...] = (
             "local rows."
         ),
     },
+    {
+        "path": "/netllm/v1/admin/bench",
+        "method": "POST",
+        "handler": "netllm_admin_bench",
+        "gate": "require_admin_access",
+        "added_for": (
+            "State-aware routing item 1b: runs inference against this "
+            "node's engines and writes profiles.json -- admin, like drain."
+        ),
+    },
 )
 
 

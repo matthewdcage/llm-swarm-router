@@ -15,6 +15,7 @@ import asyncio
 import logging
 from typing import Any
 
+from netllm_core.machine_profile import normalize_machine_profile
 from netllm_core.model_state import normalize_model_state
 from netllm_discovery.swarm import (
     PeerRecord,
@@ -123,6 +124,9 @@ class SwarmTasksMixin:
                     if "model_state" in payload
                     else None
                 ),
+                machine_profile=normalize_machine_profile(
+                    payload.get("machine_profile")
+                ),
             )
         )
         await self.refresh_local_backends()
@@ -228,6 +232,7 @@ class SwarmTasksMixin:
         if self.config.swarm.rediscover_interval_s > 0:
             self._spawn_background(self._rediscovery_loop())
         self._spawn_background(self._engine_state_loop())
+        self._spawn_background(self._auto_bench_loop())
         self.startup_warnings = warnings
         return warnings
 

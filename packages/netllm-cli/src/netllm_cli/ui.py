@@ -374,6 +374,36 @@ def model_state_table(payload: dict[str, Any] | None) -> None:
     console.print(table)
 
 
+def bench_results_table(results: list[dict[str, Any]]) -> None:
+    """``netllm bench`` output: one row per (engine, model)."""
+    table = Table(title="Benchmark", show_header=True, header_style="bold")
+    for col in ("Engine", "Model", "pp/s 256", "pp/s 2k", "tg/s", "TTFT", "Load"):
+        table.add_column(col)
+    for r in results:
+        prof = r.get("profile") or {}
+        if "error" in r:
+            table.add_row(
+                str(r.get("backend_id", "")),
+                str(r.get("model", "")),
+                f"[red]{r['error']}[/]",
+                "",
+                "",
+                "",
+                "",
+            )
+            continue
+        table.add_row(
+            str(r.get("engine") or r.get("backend_id", "")),
+            str(r.get("model", "")),
+            _fmt_num(prof.get("prefill_tps_short")),
+            _fmt_num(prof.get("prefill_tps_long")),
+            _fmt_num(prof.get("decode_tps")),
+            _fmt_num(prof.get("ttft_ms"), " ms"),
+            _fmt_num(prof.get("load_s"), " s"),
+        )
+    console.print(table)
+
+
 def peers_table(peers: list[dict[str, Any]], *, title: str) -> None:
     table = Table(title=title, show_header=True, header_style="bold")
     table.add_column("Agent")

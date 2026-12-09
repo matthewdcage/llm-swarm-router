@@ -20,6 +20,12 @@
       ]
     },
     {
+      "path": "/netllm/v1/admin/bench",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/netllm/v1/admin/config",
       "methods": [
         "POST"

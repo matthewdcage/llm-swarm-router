@@ -31,6 +31,8 @@ Key modules: `local.py`, `swarm.py`, `mdns.py`, `lan.py`, `runtime.py`, `agent_l
 - **`engine_state.py`** (state-aware routing item 1): pure `parse_*` per engine (oMLX admin status/stats/activity, Ollama `/api/ps`, LM Studio `/api/v0/models`, vLLM `/metrics` v0+v1 names + `/v1/models`, Strata) → `ModelState` rows, never raising on odd shapes; `poll_engine_state` returns `None` for "no information" (all endpoints failed / provider exposes nothing) vs `[]` for "nothing resident". **Read-only GETs only — never inference** (a forced load evicts the resident model on memory-tight Macs)
 - **`PeerRecord.model_state`**: `None` = sender omitted the key (older build → receiver uses its own passive EWMAs); `[]` = newer peer with nothing installed (authoritative). A status fetch/scan row without the key carries the last heartbeat's report forward. `PeerRecord.rtt_ms` is measured on the multi-path `/health` probe and consumed once by the agent
 
+- **`bench.py`**: `run_stream_bench` streams straight to an engine's `/chat/completions` (`temperature=0`, `stream_options.include_usage`), TTFT at the first content/reasoning delta, engine `usage` when present else chunk count. Measures only — the agent decides whether a run is allowed. `PeerRecord.machine_profile` (heartbeat, `None` for older peers) carries forward like `model_state`
+
 ## Extension contract
 
 - **Owns:** no registry. `KNOWN_PROVIDERS` and `DEFAULT_API_KEYS` in

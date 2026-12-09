@@ -13,6 +13,8 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
+from netllm_core.machine_profile import MachineProfile
+from netllm_core.model_profile import ProfileStore
 from netllm_core.models import NetllmConfig
 from netllm_core.pool import RouterPool
 from netllm_discovery.swarm import SwarmRegistry
@@ -119,6 +121,13 @@ class AgentServiceCore:
         # wasted a TCP+TLS setup on every request.
         self._upstream_cache: dict[tuple, OpenAIUpstream] = {}
         self.telemetry = TelemetryService()
+        # State-aware routing item 1b (service/profiles.py): this machine's
+        # benchmark profiles (state dir, lazy-loaded) and hardware profile.
+        self.profiles = ProfileStore()
+        self._machine_profile: MachineProfile | None = None
+        self._machine_ac_checked = 0.0
+        self._bench_lock = asyncio.Lock()
+        self._auto_bench_failed: dict[tuple[str, str], float] = {}
 
     def apply_config(self, merged: NetllmConfig) -> None:
         """Hot-apply a config change to the live router (no restart).

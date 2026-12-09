@@ -81,6 +81,8 @@ Prefer `./netllm` from the repo root, works without global PATH (`uv run` wrappe
 | `./netllm sources list` | Known harnesses (Claude Code, Codex, Gemini CLI, Cursor, Honcho, Buzz): PATH-detected, configured, enabled |
 | `./netllm sources toggle <id>` | Register (if new) and enable a source, or flip its `enabled` state — never auto-installs the CLI |
 | `./netllm connect <id>` | Print per-harness wiring (env exports, Codex TOML block); `--json`, `--print-env`, optional `--toggle` to register source |
+| `./netllm bench [--model M] [--allow-load]` | Baseline-benchmark this machine's engines (pp/s, tg/s, TTFT per engine+model); stored in the state dir and gossiped |
+| `./netllm status --models` | Per-(node, engine, model) state: loaded, context, tok/s, queue, RTT |
 | `./netllm drain [on\|off]` | Stop/resume receiving new swarm work (runtime-only, resets on restart) |
 | `./netllm config-edit` | Open `config.toml` in `$EDITOR` |
 | `./netllm config export` | Full config as JSON to stdout (settings UI) |

@@ -128,6 +128,9 @@ class RouterPool:
         # primitive (docs/state-aware-routing-plan.md item 1). Pruned with
         # the rows it describes.
         self.model_state = ModelStateStore()
+        # time.monotonic() of the last acquire: "is this node idle?" for the
+        # automatic baseline benchmark (item 1b). 0 = never.
+        self.last_activity = 0.0
 
     def _prune_model_state(self) -> None:
         self.model_state.prune({b.id for b in self._backends})
@@ -296,6 +299,7 @@ class RouterPool:
     def acquire(self, backend: Backend) -> None:
         """Count a request as in flight on this backend."""
         backend.in_flight += 1
+        self.last_activity = time.monotonic()
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = hops.get(backend.base_url, 0) + 1

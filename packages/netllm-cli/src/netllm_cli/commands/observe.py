@@ -25,6 +25,7 @@ from netllm_cli.install import (
 )
 from netllm_cli.ui import (
     agent_unreachable_message,
+    bench_results_table,
     console,
     firewall_hints,
     listen_url,
@@ -513,6 +514,66 @@ def drain(
         )
     else:
         console.print("[green]Rejoined routing.[/] No longer draining.")
+
+
+def bench(
+    model: str | None = typer.Option(
+        None, "--model", "-m", help="Benchmark just this model (default: all loaded)"
+    ),
+    all_models: bool = typer.Option(
+        False, "--all", help="Every chat model in the catalog, not only loaded ones"
+    ),
+    allow_load: bool = typer.Option(
+        False,
+        "--allow-load",
+        help="Permit loading unloaded models (evicts what is resident on "
+        "memory-tight hosts); also measures cold-load time",
+    ),
+    config: Path | None = typer.Option(None, "--config"),
+    url: str | None = typer.Option(None, "--url", help="Agent base URL"),
+) -> None:
+    """Baseline-benchmark this machine's own engines and advertise the result.
+
+    Measures prompt-processing and generation tok/s and time to first token
+    per (engine, model, settings), stores them in the state dir
+    (profiles.json) and gossips them so the mesh routes on measured speed.
+    Loaded models only unless --allow-load. Never routes to a peer.
+    """
+    cfg = load_config(_config_path_option(config))
+    base = (url or listen_url(cfg.agent.listen)).rstrip("/")
+    body: dict[str, Any] = {"all": all_models, "allow_load": allow_load}
+    if model:
+        body["model"] = model
+    console.print("[dim]Benchmarking — 7 short requests per model…[/]")
+    try:
+        with httpx.Client(timeout=None) as client:
+            resp = client.post(f"{base}/netllm/v1/admin/bench", json=body)
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as exc:
+        msg, hints = agent_unreachable_message(base, exc)
+        print_error("Agent unreachable", msg, hints=hints)
+        raise typer.Exit(1) from exc
+    results = data.get("results") or []
+    if not results:
+        print_warnings(
+            [
+                "Nothing to benchmark — no loaded chat models on this machine. "
+                "Load one in your engine, or pass --model NAME --allow-load"
+            ]
+        )
+        raise typer.Exit(1)
+    machine = data.get("machine") or {}
+    if machine:
+        console.print(
+            f"[bold]Machine[/] {machine.get('cpu_model') or machine.get('arch')} · "
+            f"{machine.get('ram_gb', 0):.0f} GB"
+            + (" unified" if machine.get("unified_memory") else "")
+            + (" · on battery" if machine.get("on_ac_power") is False else "")
+        )
+    bench_results_table(results)
+    if any("error" in r for r in results):
+        raise typer.Exit(1)
 
 
 def status(

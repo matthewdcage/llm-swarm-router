@@ -175,6 +175,13 @@
   ],
   "routes_added_after_split": [
     {
+      "path": "/netllm/v1/admin/bench",
+      "method": "POST",
+      "handler": "netllm_admin_bench",
+      "gate": "require_admin_access",
+      "added_for": "State-aware routing item 1b: runs inference against this node's engines and writes profiles.json -- admin, like drain."
+    },
+    {
       "path": "/netllm/v1/cloud/providers/{provider_id}/verify",
       "method": "POST",
       "handler": "netllm_cloud_provider_verify",

@@ -59,6 +59,8 @@ writer), `admin.py`, `metrics.py`, `shard.py`, `request_plan.py`, `candidates.py
 
 - **Model state (state-aware routing item 1)**: `_engine_state_loop` (`swarm_tasks`, every `ENGINE_POLL_S`=5 s) → `poll_engine_states()` (`backends`) over `local_state_backend_ids()` (local, non-cloud, non-peer rows). `AttemptRecorder.success` folds every accounted response into `pool.model_state.observe` keyed by the **served** id (`resolver.upstream_model`), never allowed to break accounting. Heartbeat/status key `model_state` (local rows only); `handle_heartbeat` distinguishes key-absent (`None`) from `rows: []`; `refresh_local_backends` → `_ingest_peer_model_state`. `GET /netllm/v1/model-state` (read gate) = mesh-wide rows + peer RTT; `netllm status --models` renders it
 
+- **Profiles + benchmark (item 1b, `service/profiles.py`)**: `bench_model` refuses peer/cloud/anthropic rows and **unloaded models unless `allow_load`** (the only path that measures `load_s`); traffic goes straight to the engine, never the pool, so it never touches telemetry, `routed_counts` or passive EWMAs. `_auto_bench_loop` (60 s) benches one **loaded**, idle (`pool.last_activity` ≥ 30 s, `in_flight` 0, engine queue 0), on-AC model whose profile is missing/stale; overlapped runs are stored stale; failures cool down 1 h; `NETLLM_AUTO_BENCH=0` opts out. Heartbeat adds `machine_profile`; `model_state` rows carry `bench` via `attach_bench_to_state`. `POST /netllm/v1/admin/bench` (admin gate) ← `netllm bench`
+
 ## Extension contract
 
 - **Owns:** the API **surfaces** — `Surface` and `SURFACE_SPECS`

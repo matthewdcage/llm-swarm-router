@@ -202,6 +202,9 @@ class PeerRecord:
     # receiver falls back to its own passive measurements; [] = a newer
     # peer reporting nothing installed, which is authoritative.
     model_state: list[ModelState] | None = None
+    # State-aware routing item 1b: the peer's self-reported hardware
+    # (heartbeat ``machine_profile``); None for an older peer.
+    machine_profile: dict[str, Any] | None = None
     # Router-measured RTT (ms) to the active listen URL at the last
     # multi-path probe; 0 = not measured.
     rtt_ms: float = 0.0
@@ -316,6 +319,8 @@ class SwarmRegistry:
         # heartbeat's report rather than reverting to "unknown".
         if record.model_state is None and previous.model_state is not None:
             record.model_state = previous.model_state
+        if record.machine_profile is None and previous.machine_profile is not None:
+            record.machine_profile = previous.machine_profile
         if not record.rtt_ms and previous.rtt_ms:
             record.rtt_ms = previous.rtt_ms
 

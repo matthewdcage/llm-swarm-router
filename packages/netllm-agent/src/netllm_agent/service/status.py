@@ -186,9 +186,10 @@ class StatusMixin:
             # State-aware routing item 1: per-(engine, model) state for this
             # node's own engines. Additive; an older peer ignores it, and a
             # receiver distinguishes "key absent" (old sender) from "rows: []".
-            "model_state": self.pool.model_state.to_wire(
-                self.local_state_backend_ids()
-            ),
+            "model_state": self._model_state_wire(),
+            # Item 1b: this machine's hardware (battery state refreshed
+            # every minute). Additive; ~300 bytes.
+            "machine_profile": self.machine_profile_wire(),
             "also_reachable_at": self.own_alternate_urls(),
             # UI-4a. The same addresses, classified and ordered
             # (`netllm_discovery.lan.ADDRESS_KINDS`), so a client can tell a
@@ -241,8 +242,13 @@ class StatusMixin:
             payload["omlx_admin_url"] = omlx_admin
         return payload
 
+    def _model_state_wire(self) -> dict[str, Any]:
+        self.attach_bench_to_state()
+        return self.pool.model_state.to_wire(self.local_state_backend_ids())
+
     def model_state_payload(self) -> dict[str, Any]:
         """Mesh-wide model state for ``GET /netllm/v1/model-state``."""
+        self.attach_bench_to_state()
         store = self.pool.model_state
         local_ids = self.local_state_backend_ids()
         hostnames = {
@@ -261,10 +267,17 @@ class StatusMixin:
             )
             row["scope"] = "local" if state.backend_id in local_ids else "remote"
             rows.append(row)
+        machines: dict[str, Any] = {
+            self.config.agent.hostname: self.machine_profile_wire()
+        }
+        for p in self.swarm.peers.values():
+            if p.machine_profile:
+                machines[p.hostname or p.agent_id] = p.machine_profile
         return {
             "v": 1,
             "rows": rows,
             "rtt_ms": {bid: round(ms, 1) for bid, ms in store.rtt_ms.items()},
+            "machines": machines,
         }
 
     def peer_config_warnings(self) -> list[str]:

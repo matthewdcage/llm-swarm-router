@@ -135,6 +135,18 @@ def default_log_dir() -> Path:
     return Path.home() / ".local" / "state" / "netllm" / "logs"
 
 
+def default_state_dir() -> Path:
+    """Machine-generated state (benchmark profiles), never user config.
+
+    ``NETLLM_STATE_DIR`` overrides it (tests, packaging). Siblings of
+    ``default_log_dir()`` on every platform.
+    """
+    override = os.environ.get("NETLLM_STATE_DIR")
+    if override:
+        return Path(override)
+    return default_log_dir().parent
+
+
 def default_discovery_providers() -> list[str]:
     """Providers enabled by default on this platform.
 
