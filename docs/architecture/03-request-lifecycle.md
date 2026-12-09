@@ -145,9 +145,13 @@ event, so everything that could still pick a different backend has happened
 before the caller holds a session. `StreamSession` then owns per-line model
 restore, usage capture, success accounting, shard completion, the `yielded_any`
 no-replay rule, and release — on clean end, on mid-stream failure, and on client
-disconnect (`GeneratorExit`) alike. It reads one chunk ahead of its consumer, so
-a consumer that stops at its own terminator (the Responses bridge breaks at
-`data: [DONE]`) can no longer strand the accounting.
+disconnect (`GeneratorExit`) alike. It hands each chunk on the moment it
+arrives and settles success just before the surface's terminator frame leaves
+(`adapter.is_stream_terminator`: `data: [DONE]` or `event: message_stop`), so a
+consumer that stops at its own terminator (the Responses bridge breaks at
+`data: [DONE]`) can no longer strand the accounting. An earlier version read one
+chunk ahead instead, which delayed every streamed token by one inter-token
+interval.
 
 ## Routing decision flow
 

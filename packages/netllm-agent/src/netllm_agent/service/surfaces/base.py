@@ -218,6 +218,8 @@ class SurfaceAdapter(Protocol):
         self, plan: RequestPlan, invocation: Invocation, chunk: str
     ) -> str: ...
 
+    def is_stream_terminator(self, chunk: str) -> bool: ...
+
     def mid_stream_error_frame(self, exc: BaseException) -> tuple[str, ...]: ...
 
 
@@ -372,6 +374,16 @@ class OpenAIDialectAdapter(BaseAdapter):
     def wire_error(self, status_code: int, message: str) -> dict[str, object]:
         return openai_error_body(status_code, message)
 
+    def is_stream_terminator(self, chunk: str) -> bool:
+        """``data: [DONE]`` — the frame an OpenAI client stops reading at.
+
+        ``StreamSession`` settles the attempt's accounting before it hands
+        this frame on (the Responses bridge ``break``s here, D16). The SDK
+        wire iterator normalizes the frame to exactly ``data: [DONE]\\n\\n``;
+        the strip keeps the check honest for an upstream that pads it.
+        """
+        return chunk.strip() == "data: [DONE]"
+
     def mid_stream_error_frame(self, exc: BaseException) -> tuple[str, ...]:
         """OpenAI dialect: an error chunk, then the stream's terminator.
 
@@ -429,6 +441,15 @@ class AnthropicDialectAdapter(BaseAdapter):
 
     def wire_error(self, status_code: int, message: str) -> dict[str, object]:
         return anthropic_error_body(status_code, message)
+
+    def is_stream_terminator(self, chunk: str) -> bool:
+        """``event: message_stop`` — this dialect's end-of-stream frame.
+
+        Both arms emit one SSE event per chunk with the ``event:`` line
+        first: the native arm (``netllm_sdk_anthropic.client``) and the
+        translated arm (``anthropic_bridge._sse_event``) alike.
+        """
+        return chunk.lstrip().startswith("event: message_stop")
 
     def mid_stream_error_frame(self, exc: BaseException) -> tuple[str, ...]:
         """[D9] Anthropic dialect: an ``error`` event, then its terminator.

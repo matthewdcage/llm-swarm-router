@@ -399,3 +399,225 @@ def test_usage_absent_is_tolerated() -> None:
         assert result.status == 200
         assert env.service._request_count == before + 1
         _assert_balanced(env.service, "chat-s")
+
+
+# ---------------------------------------------------------------------------
+# No hold-back: a chunk leaves the moment it arrives
+# ---------------------------------------------------------------------------
+
+# Per dialect: (adapter, scenario factory, model, first content frame,
+# terminator frame). Frames are shaped exactly as each upstream arm emits
+# them — one SSE event per chunk.
+_OPENAI_CONTENT = (
+    'data: {"object": "chat.completion.chunk", "choices": [{"index": 0, '
+    '"delta": {"content": "tok"}, "finish_reason": null}]}\n\n'
+)
+_ANTHROPIC_CONTENT = (
+    'event: content_block_delta\ndata: {"type": "content_block_delta", '
+    '"index": 0, "delta": {"type": "text_delta", "text": "tok"}}\n\n'
+)
+DIALECTS = [
+    (
+        "chat",
+        ChatAdapter,
+        _chat_scenario,
+        CHAT,
+        Surface.CHAT,
+        _OPENAI_CONTENT,
+        "data: [DONE]\n\n",
+    ),
+    (
+        "messages",
+        MessagesAdapter,
+        _messages_scenario,
+        CLAUDE,
+        Surface.MESSAGES,
+        _ANTHROPIC_CONTENT,
+        'event: message_stop\ndata: {"type": "message_stop"}\n\n',
+    ),
+]
+DIALECT_IDS = [case[0] for case in DIALECTS]
+
+
+class _GatedUpstream:
+    """An upstream that emits its frames one at a time, on request.
+
+    ``release()`` lets exactly one more frame out. A consumer that receives
+    frame *n* while frame *n+1* has not been released proves the engine is
+    not reading ahead of it — which it used to, costing every streamed
+    token one full inter-token interval.
+    """
+
+    def __init__(self, frames: list[str], fail_after: Exception | None = None):
+        self._frames = frames
+        self._fail_after = fail_after
+        self._gate = asyncio.Semaphore(1)  # frame 0 is free: connect needs it
+
+    def release(self) -> None:
+        self._gate.release()
+
+    async def stream(self) -> Any:
+        for frame in self._frames:
+            await self._gate.acquire()
+            yield frame
+        if self._fail_after is not None:
+            await self._gate.acquire()
+            raise self._fail_after
+
+
+def _gated_session(
+    monkeypatch: pytest.MonkeyPatch,
+    env: Any,
+    adapter_cls: type,
+    surface: Surface,
+    model: str,
+    upstream: _GatedUpstream,
+) -> Any:
+    monkeypatch.setattr(
+        adapter_cls, "invoke_stream", lambda self, plan, invocation: upstream.stream()
+    )
+    body: dict[str, Any] = {"model": model, "messages": USER, "stream": True}
+    if surface is Surface.MESSAGES:
+        body["max_tokens"] = 16
+    plan = env.service.build_request_plan(body, None, surface=surface)
+    return open_stream(adapter_cls(env.service), plan)
+
+
+@pytest.mark.parametrize(
+    ("label", "adapter_cls", "factory", "model", "surface", "content", "term"),
+    DIALECTS,
+    ids=DIALECT_IDS,
+)
+def test_each_chunk_is_handed_on_before_the_next_exists(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    adapter_cls: type,
+    factory: Any,
+    model: str,
+    surface: Surface,
+    content: str,
+    term: str,
+) -> None:
+    """The consumer gets every frame while the upstream is still holding
+    the next one back. With a one-chunk read-ahead the very first
+    ``anext`` blocks until frame 1 exists, and this test times out."""
+    upstream = _GatedUpstream([content, content, term])
+    with contract_environment(factory([ok_stream()])) as env:
+
+        async def run() -> list[str]:
+            session = await _gated_session(
+                monkeypatch, env, adapter_cls, surface, model, upstream
+            )
+            it = aiter(session)
+            got: list[str] = []
+            for _ in range(3):
+                got.append(await asyncio.wait_for(anext(it), timeout=2))
+                upstream.release()
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(it), timeout=2)
+            return got
+
+        got = asyncio.run(run())
+        assert len(got) == 3, f"{label}: {got}"
+        _assert_balanced(env.service, label)
+
+
+@pytest.mark.parametrize(
+    ("label", "adapter_cls", "factory", "model", "surface", "content", "term"),
+    DIALECTS,
+    ids=DIALECT_IDS,
+)
+def test_success_is_settled_before_the_terminator_is_handed_on(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    adapter_cls: type,
+    factory: Any,
+    model: str,
+    surface: Surface,
+    content: str,
+    term: str,
+) -> None:
+    """[D16] A consumer that stops at the terminator strands nothing.
+
+    The upstream never ends on its own here (frame 2 is never released past
+    the terminator), so the only way success can be recorded is ahead of
+    the terminator frame — the exact guarantee the Responses bridge, which
+    ``break``s at ``data: [DONE]``, depends on.
+    """
+    upstream = _GatedUpstream([content, term, content])
+    with contract_environment(factory([ok_stream()])) as env:
+        before = env.service._request_count
+
+        async def run() -> int:
+            session = await _gated_session(
+                monkeypatch, env, adapter_cls, surface, model, upstream
+            )
+            it = aiter(session)
+            await asyncio.wait_for(anext(it), timeout=2)
+            upstream.release()
+            frame = await asyncio.wait_for(anext(it), timeout=2)
+            assert frame.strip() == term.strip()
+            counted = env.service._request_count
+            await it.aclose()  # the consumer walks away at its terminator
+            return counted
+
+        counted = asyncio.run(run())
+        assert counted == before + 1, f"{label}: success not settled in time"
+        _assert_balanced(env.service, label)
+
+
+@pytest.mark.parametrize(
+    ("label", "adapter_cls", "factory", "model", "surface", "content", "term"),
+    DIALECTS,
+    ids=DIALECT_IDS,
+)
+def test_failure_after_the_terminator_books_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    adapter_cls: type,
+    factory: Any,
+    model: str,
+    surface: Surface,
+    content: str,
+    term: str,
+) -> None:
+    """The client already has a complete stream: no error frame after its
+    terminator, and no failure booked on top of the recorded success."""
+    from netllm_sdk_openai.errors import OpenAIUpstreamError
+
+    upstream = _GatedUpstream(
+        [content, term], fail_after=OpenAIUpstreamError("connection reset")
+    )
+    with contract_environment(factory([ok_stream()])) as env:
+        failures: list[Any] = []
+        real_mark_failure = env.service.pool.mark_failure
+
+        def spy(backend: Any, **kwargs: Any) -> Any:
+            failures.append(backend)
+            return real_mark_failure(backend, **kwargs)
+
+        monkeypatch.setattr(env.service.pool, "mark_failure", spy)
+        before = env.service._request_count
+
+        async def run() -> list[str]:
+            session = await _gated_session(
+                monkeypatch, env, adapter_cls, surface, model, upstream
+            )
+            it = aiter(session)
+            got: list[str] = []
+            while True:
+                # Bounded: with a read-ahead the gated upstream deadlocks.
+                try:
+                    frame = await asyncio.wait_for(anext(it), timeout=2)
+                except StopAsyncIteration:
+                    return got
+                got.append(frame)
+                upstream.release()
+
+        got = asyncio.run(run())
+        assert [f.strip() for f in got] == [content.strip(), term.strip()], (
+            f"{label}: frames after the terminator: {got}"
+        )
+        assert env.service._request_count == before + 1
+        assert failures == [], f"{label}: booked a failure after success"
+        _assert_balanced(env.service, label)
