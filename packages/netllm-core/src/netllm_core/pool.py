@@ -176,6 +176,14 @@ class RouterPool:
         # is constant between checkpoints). Feeds the passive samples'
         # contention level (model_state.observe concurrency=).
         self._conc: dict[str, deque[tuple[float, float, int]]] = {}
+        # This node's own in-flight requests per backend id: what
+        # mean_concurrency integrates. Not ``Backend.in_flight``: a peer row
+        # is rebuilt on every heartbeat from the peer's reported load (which
+        # already includes our forwarded requests) plus our own hops, and a
+        # release lands on whichever row object the request started on, so
+        # that count double-counted and went stale between heartbeats (live:
+        # a 6-way burst integrated to 18 and learned parallel_eff 10.9).
+        self._own_in_flight: dict[str, int] = {}
         # Session key -> backend this router last routed it to (LRU). Where
         # the conversation's prefix cache actually is; selection may run in
         # a worker thread, hence the lock.
@@ -223,9 +231,11 @@ class RouterPool:
         for b in new_backends:
             existing = by_url.get(b.base_url)
             if b.id.startswith("peer:"):
-                # Peer rows arrive with heartbeat-reported load; add our
-                # own in-flight hops so load is visible between heartbeats.
-                b.in_flight += self._own_peer_hops.get(b.base_url, 0)
+                # Peer rows arrive with heartbeat-reported load, which
+                # already counts our forwarded requests (as of the
+                # heartbeat). Our own live hops are a floor between
+                # heartbeats; adding them double-counted every request.
+                b.in_flight = max(b.in_flight, self._own_peer_hops.get(b.base_url, 0))
                 if existing is not None:
                     b.latency_ema_ms = existing.latency_ema_ms
                 # The rebuilt row's health defaults to "unknown", but the
@@ -347,12 +357,26 @@ class RouterPool:
                 return b
         return None
 
+    def _rebuilt_row(self, backend: Backend) -> Backend | None:
+        """The pool's current row for ``backend`` when it is a different
+        object: peer rows are replaced on every heartbeat, while a request
+        keeps the row it started on."""
+        for b in self._backends:
+            if b.id == backend.id and b.base_url == backend.base_url:
+                return None if b is backend else b
+        return None
+
     def acquire(self, backend: Backend) -> None:
         """Count a request as in flight on this backend."""
         backend.in_flight += 1
+        current = self._rebuilt_row(backend)
+        if current is not None:
+            current.in_flight += 1
         self.last_activity = time.monotonic()
         self._last_used[backend.id] = self.last_activity
-        self._conc_tick(backend.id, backend.in_flight, self.last_activity)
+        own = self._own_in_flight.get(backend.id, 0) + 1
+        self._own_in_flight[backend.id] = own
+        self._conc_tick(backend.id, own, self.last_activity)
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = hops.get(backend.base_url, 0) + 1
@@ -360,7 +384,13 @@ class RouterPool:
     def release(self, backend: Backend) -> None:
         """Mark a request complete on this backend."""
         backend.in_flight = max(0, backend.in_flight - 1)
-        self._conc_tick(backend.id, backend.in_flight, time.monotonic())
+        current = self._rebuilt_row(backend)
+        if current is not None:
+            # Keep the row routing reads in step, not just the stale one.
+            current.in_flight = max(0, current.in_flight - 1)
+        own = max(0, self._own_in_flight.get(backend.id, 0) - 1)
+        self._own_in_flight[backend.id] = own
+        self._conc_tick(backend.id, own, time.monotonic())
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = max(0, hops.get(backend.base_url, 0) - 1)

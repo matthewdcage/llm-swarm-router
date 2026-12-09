@@ -388,3 +388,53 @@ def test_live_replay_then_bursts_split_consistently() -> None:
         assert lo <= picks[MBP] <= hi, (size, picks)
         for b in taken:
             pool.release(b)
+
+
+def test_peer_heartbeat_load_does_not_inflate_concurrency() -> None:
+    """Live at 635aa0d: a peer row's in_flight is rebuilt from the peer's
+    heartbeat (which already counts our forwarded requests) plus our own
+    hops. Releasing on the pre-heartbeat row leaves the rebuilt row at the
+    stale reported load, so the next burst integrated 6 + 6 + its own and a
+    6-way burst learned parallel_eff 10.9. mean_concurrency must count only
+    our own requests, once, across heartbeat row rebuilds."""
+    pool = RouterPool()
+    row = _peer(MINI)
+    pool.set_backends([row])
+    for _ in range(6):
+        pool.acquire(row)
+    fresh = _peer(MINI)
+    fresh.in_flight = 6  # the peer reports our 6 as its load
+    pool.merge_backends([fresh])
+    for _ in range(6):
+        pool.release(row)  # the engine still holds the pre-heartbeat row
+    rebuilt = next(b for b in pool.backends if b.id == MINI)
+    time.sleep(0.03)
+    for _ in range(6):  # the next burst lands on the rebuilt row
+        pool.acquire(rebuilt)
+    time.sleep(0.05)
+    assert pool.mean_concurrency(MINI, 0.04) == pytest.approx(6.0, abs=0.05)
+
+
+def test_peer_row_load_is_not_double_counted_or_stale() -> None:
+    """Routing's view of a peer's load (Backend.in_flight, read by
+    least_load and by the ETA scorer's requests-ahead): the heartbeat
+    already counts our forwarded requests, so our hops are a floor, not an
+    addition; releases on the pre-heartbeat row reach the rebuilt one."""
+    pool = RouterPool()
+    row = _peer(MINI)
+    pool.set_backends([row])
+    for _ in range(6):
+        pool.acquire(row)
+    fresh = _peer(MINI)
+    fresh.in_flight = 6
+    pool.merge_backends([fresh])
+    rebuilt = next(b for b in pool.backends if b.id == MINI)
+    assert rebuilt.in_flight == 6
+    for _ in range(6):
+        pool.release(row)
+    assert rebuilt.in_flight == 0
+    # Someone else's load on the peer still shows.
+    other = _peer(MINI)
+    other.in_flight = 3
+    pool.merge_backends([other])
+    assert next(b for b in pool.backends if b.id == MINI).in_flight == 3
