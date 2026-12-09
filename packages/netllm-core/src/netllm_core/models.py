@@ -101,6 +101,9 @@ SCORING_HEADER = "x-netllm-scoring"
 # Conversation key for prompt-cache stickiness (item 3). Optional from
 # callers; a gateway always forwards the resolved key on an agent hop.
 SESSION_HEADER = "x-netllm-session"
+# Response headers: which backend row and which machine served the request.
+SERVED_BY_HEADER = "x-netllm-served-by"
+NODE_HEADER = "x-netllm-node"
 # Hop counter set on agent→agent forwards. Backstop loop guard in case a
 # peer ignores or strips the local-only header.
 HOPS_HEADER = "x-netllm-hops"

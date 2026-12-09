@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from netllm_sdk_anthropic.client import AnthropicUpstreamError
 from netllm_sdk_openai.client import OpenAIUpstreamError
@@ -55,6 +55,15 @@ async def started_stream(gen: AsyncIterator[str]) -> AsyncIterator[str]:
 def register(ctx: RouteContext) -> None:
     app = ctx.app
     service = ctx.service
+
+    def _with_served_by(response: Response, result: Any) -> Any:
+        """Name the serving backend + machine on a non-streamed reply."""
+        headers = service.served_by_headers()
+        target = result if isinstance(result, Response) else response
+        for key, value in headers.items():
+            target.headers[key] = value
+        return result
+
     gates = ctx.gates
 
     # --- OpenAI-compatible proxy ---
@@ -64,22 +73,27 @@ def register(ctx: RouteContext) -> None:
         return await service.list_models_aggregated()
 
     @app.post("/v1/chat/completions")
-    async def openai_chat_completions(request: Request) -> Any:
+    async def openai_chat_completions(request: Request, response: Response) -> Any:
         gates.require_inference_access(request)
         payload = await parse_inference_json(request)
         stream = bool(payload.get("stream"))
 
         try:
             if stream:
-                return StreamingResponse(
-                    await started_stream(
-                        service.proxy_chat_completion_stream(
-                            payload, headers=request.headers
-                        )
-                    ),
-                    media_type="text/event-stream",
+                stream_body = await started_stream(
+                    service.proxy_chat_completion_stream(
+                        payload, headers=request.headers
+                    )
                 )
-            return await service.proxy_chat_completion(payload, headers=request.headers)
+                return StreamingResponse(
+                    stream_body,
+                    media_type="text/event-stream",
+                    headers=service.served_by_headers(),
+                )
+            return _with_served_by(
+                response,
+                await service.proxy_chat_completion(payload, headers=request.headers),
+            )
         except SourceCapacityExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except AgentCapacityExceeded as exc:
@@ -91,7 +105,7 @@ def register(ctx: RouteContext) -> None:
             ) from exc
 
     @app.post("/v1/responses")
-    async def openai_responses(request: Request) -> Any:
+    async def openai_responses(request: Request, response: Response) -> Any:
         """Codex CLI surface: Codex requires wire_api = "responses" for
         every custom provider (Chat Completions removed Feb 2026) — see
         docs/cli-source-routing-plan.md and
@@ -102,13 +116,18 @@ def register(ctx: RouteContext) -> None:
 
         try:
             if stream:
-                return StreamingResponse(
-                    await started_stream(
-                        service.proxy_responses_stream(payload, headers=request.headers)
-                    ),
-                    media_type="text/event-stream",
+                stream_body = await started_stream(
+                    service.proxy_responses_stream(payload, headers=request.headers)
                 )
-            return await service.proxy_responses(payload, headers=request.headers)
+                return StreamingResponse(
+                    stream_body,
+                    media_type="text/event-stream",
+                    headers=service.served_by_headers(),
+                )
+            return _with_served_by(
+                response,
+                await service.proxy_responses(payload, headers=request.headers),
+            )
         except SourceCapacityExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except AgentCapacityExceeded as exc:
@@ -120,11 +139,14 @@ def register(ctx: RouteContext) -> None:
             ) from exc
 
     @app.post("/v1/embeddings")
-    async def openai_embeddings(request: Request) -> Any:
+    async def openai_embeddings(request: Request, response: Response) -> Any:
         gates.require_inference_access(request)
         payload = await parse_inference_json(request)
         try:
-            return await service.proxy_embeddings(payload, headers=request.headers)
+            return _with_served_by(
+                response,
+                await service.proxy_embeddings(payload, headers=request.headers),
+            )
         except SourceCapacityExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except AgentCapacityExceeded as exc:
@@ -137,7 +159,7 @@ def register(ctx: RouteContext) -> None:
 
     # --- Anthropic Messages API proxy ---
     @app.post("/v1/messages")
-    async def anthropic_messages(request: Request) -> Any:
+    async def anthropic_messages(request: Request, response: Response) -> Any:
         gates.require_inference_access(request)
         payload = await parse_inference_json(request)
         stream = bool(payload.get("stream"))
@@ -149,13 +171,17 @@ def register(ctx: RouteContext) -> None:
 
         try:
             if stream:
-                return StreamingResponse(
-                    await started_stream(
-                        service.proxy_messages_stream(payload, headers=request.headers)
-                    ),
-                    media_type="text/event-stream",
+                stream_body = await started_stream(
+                    service.proxy_messages_stream(payload, headers=request.headers)
                 )
-            return await service.proxy_messages(payload, headers=request.headers)
+                return StreamingResponse(
+                    stream_body,
+                    media_type="text/event-stream",
+                    headers=service.served_by_headers(),
+                )
+            return _with_served_by(
+                response, await service.proxy_messages(payload, headers=request.headers)
+            )
         except SourceCapacityExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except AgentCapacityExceeded as exc:

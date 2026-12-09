@@ -13,6 +13,7 @@ import logging
 from typing import Any
 
 from netllm_core.capabilities import model_capability
+from netllm_core.models import NODE_HEADER, SERVED_BY_HEADER
 from netllm_core.update import compare_versions, is_version_like, mesh_skew
 from netllm_core.version import get_version
 from netllm_discovery.lan import (
@@ -28,6 +29,8 @@ from netllm_discovery.local import (
     probe_omlx_admin_for_backends,
 )
 from netllm_discovery.swarm import MAX_PEER_ALSO_REACHABLE, MAX_PEER_PROVIDERS
+
+from .engine import SERVED_BY
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +255,26 @@ class StatusMixin:
         if omlx_admin:
             payload["omlx_admin_url"] = omlx_admin
         return payload
+
+    def served_by_headers(self) -> dict[str, str]:
+        """``x-netllm-served-by`` (backend row id) and ``x-netllm-node``
+        (machine) for the backend this request's attempt walk used last.
+        Empty when nothing was selected (e.g. the request failed early)."""
+        backend = SERVED_BY.get()
+        if backend is None:
+            return {}
+        node = self.config.agent.hostname
+        if backend.id.startswith("peer:"):
+            agent_id = backend.agent_id or backend.id.removeprefix("peer:")
+            peer = self.swarm.peers.get(agent_id)
+            node = (peer.hostname if peer is not None else "") or agent_id
+        elif backend.cloud_provider:
+            node = backend.cloud_provider
+
+        def _ascii(value: str) -> str:
+            return value.encode("ascii", "replace").decode()[:128]
+
+        return {SERVED_BY_HEADER: _ascii(backend.id), NODE_HEADER: _ascii(node)}
 
     def _model_state_wire(self) -> dict[str, Any]:
         self.attach_bench_to_state()

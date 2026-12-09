@@ -65,6 +65,9 @@ writer), `admin.py`, `metrics.py`, `shard.py`, `request_plan.py`, `candidates.py
 
 - **Session stickiness (item 3)**: `build_request_plan` derives the key **only when `routing.scoring == "eta"`** on chat-capable surfaces (never embeddings), stores it on `plan.estimate`, and adds it to `plan.headers` so `_peer_forward_headers` forwards `x-netllm-session` (≤128 chars) on agent hops. Legacy requests forward exactly the old header set (`test_peer_hop_sets_local_only_default_header`). `status_payload.scoring_stats` = counters only (it is also the heartbeat)
 
+- **Dead backends / unprobed peers**: `AttemptRecorder.failure` passes `connect_error=is_connect_failure(exc)`. `_engine_state_loop` also runs `warm_peer_health()` (merge peer rows, non-forced `pool.refresh_peer_health` in a thread) so a heartbeating peer never sits in `unknown` and selection finds health cached
+- **Served-by headers**: `engine.SERVED_BY` (contextvar) is set each time `_walk_schedule` yields a backend; `routes/inference.py` adds `x-netllm-served-by` (row id) and `x-netllm-node` (machine: own hostname, peer hostname, or cloud provider) via `service.served_by_headers()` — on `StreamingResponse(headers=...)` after `started_stream`'s first chunk, and on non-streamed replies via the injected `Response`
+
 ## Extension contract
 
 - **Owns:** the API **surfaces** — `Surface` and `SURFACE_SPECS`
