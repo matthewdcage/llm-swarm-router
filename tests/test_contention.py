@@ -415,26 +415,161 @@ def test_peer_heartbeat_load_does_not_inflate_concurrency() -> None:
     assert pool.mean_concurrency(MINI, 0.04) == pytest.approx(6.0, abs=0.05)
 
 
-def test_peer_row_load_is_not_double_counted_or_stale() -> None:
+def test_peer_row_load_is_not_double_counted_or_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Routing's view of a peer's load (Backend.in_flight, read by
     least_load and by the ETA scorer's requests-ahead): the heartbeat
     already counts our forwarded requests, so our hops are a floor, not an
-    addition; releases on the pre-heartbeat row reach the rebuilt one."""
+    addition; releases on the pre-heartbeat row reach the rebuilt one; and
+    a lagging report doesn't show our finished requests as a queue."""
+    import netllm_core.pool as pool_mod
+
+    clock = [1000.0]
+    monkeypatch.setattr(pool_mod.time, "monotonic", lambda: clock[0])
     pool = RouterPool()
     row = _peer(MINI)
     pool.set_backends([row])
+
+    def heartbeat(reported: int) -> int:
+        fresh = _peer(MINI)
+        fresh.in_flight = reported
+        pool.merge_backends([fresh])
+        return next(b for b in pool.backends if b.id == MINI).in_flight
+
     for _ in range(6):
         pool.acquire(row)
-    fresh = _peer(MINI)
-    fresh.in_flight = 6
-    pool.merge_backends([fresh])
+    assert heartbeat(6) == 6  # ours, counted once
     rebuilt = next(b for b in pool.backends if b.id == MINI)
-    assert rebuilt.in_flight == 6
+    clock[0] += 5.0
     for _ in range(6):
         pool.release(row)
     assert rebuilt.in_flight == 0
-    # Someone else's load on the peer still shows.
-    other = _peer(MINI)
-    other.in_flight = 3
-    pool.merge_backends([other])
-    assert next(b for b in pool.backends if b.id == MINI).in_flight == 3
+    # The next refresh re-applies the snapshot that still has our 6.
+    assert heartbeat(6) == 0
+    # Someone else's load still shows, net of our recent completions...
+    assert heartbeat(9) == 3
+    # ...and in full once our completions are older than any snapshot.
+    clock[0] += pool_mod.PEER_REPORT_LAG_S + 1
+    assert heartbeat(3) == 3
+
+
+# ------------------------------------- live replay at 635aa0d, end to end
+#
+# The same live sequence, but through the gateway's real counting path:
+# RouterPool.acquire/release, peer rows rebuilt by heartbeats that report
+# our own forwarded requests (and lag: the heartbeat after a burst still
+# reports it), mean_concurrency on a simulated clock, and observe() as
+# accounting calls it. At 635aa0d this learned P 10.9 (mini) / 7.2 (MBP)
+# and sent 6-way bursts 0/6 to the mini.
+
+_LIVE_SPLITS_635 = [(1, 5), (0, 6), (0, 6), (0, 6), (8, 2), (8, 2), (8, 2), (7, 3)]
+
+
+def _replay_through_pool(monkeypatch: pytest.MonkeyPatch) -> RouterPool:
+    import netllm_core.pool as pool_mod
+
+    clock = [1000.0]
+    monkeypatch.setattr(pool_mod.time, "monotonic", lambda: clock[0])
+    pool = RouterPool()
+    pool.set_backends([_peer(MINI), _peer(MBP)])
+    pool.scoring = "eta"
+    store = pool.model_state
+
+    def row(bid: str):
+        return next(b for b in pool.backends if b.id == bid)
+
+    def heartbeat(reported: dict[str, int]) -> None:
+        fresh = []
+        for bid in (MINI, MBP):
+            b = _peer(bid)
+            b.in_flight = reported.get(bid, 0)
+            fresh.append(b)
+        pool.merge_backends(fresh)
+
+    # Cold warm-ups, one at a time.
+    for bid, ttft, prompt in ((MINI, 8.31, 3326), (MBP, 14.98, 9663)):
+        b = row(bid)
+        pool.acquire(b)
+        clock[0] += ttft + 0.2
+        store.observe(
+            bid,
+            M,
+            latency_s=ttft + 0.2,
+            ttft_s=ttft,
+            prompt_tokens=prompt,
+            completion_tokens=20,
+            concurrency=pool.mean_concurrency(bid, ttft + 0.2),
+        )
+        pool.release(b)
+        clock[0] += 2.0
+    for mbp_n, mini_n in _LIVE_SPLITS_635:
+        counts = {MBP: mbp_n, MINI: mini_n}
+        held = {bid: [row(bid)] * k for bid, k in counts.items()}
+        start = clock[0]
+        for bid, rows in held.items():
+            for b in rows:
+                pool.acquire(b)
+        clock[0] += 0.3
+        heartbeat(counts)  # mid-burst: the peers report our requests
+        ends = []
+        for bid, k in counts.items():
+            if k:
+                r1, slots = _TRUE[bid]
+                ends.append((start + 0.5 + OUT / (r1 * min(1.0, slots / k)), bid))
+        for end, bid in sorted(ends):
+            clock[0] = max(clock[0], end)
+            latency = clock[0] - start
+            for b in held[bid]:
+                store.observe(
+                    bid,
+                    M,
+                    latency_s=latency,
+                    ttft_s=0.5,
+                    prompt_tokens=PROMPT,
+                    completion_tokens=OUT,
+                    concurrency=pool.mean_concurrency(bid, latency),
+                )
+                pool.release(b)  # the pre-heartbeat row
+        heartbeat(counts)  # lagging: still reports the finished burst
+        clock[0] += 3.0
+    return pool
+
+
+def test_live_635_replay_learns_real_parallelism(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _replay_through_pool(monkeypatch)
+    mini, mbp = pool.model_state.get(MINI, M), pool.model_state.get(MBP, M)
+    assert mini is not None and mbp is not None
+    assert mini.load_s is not None and mbp.load_s is not None
+    assert 1.3 <= (mini.parallel_eff or 0) <= 2.0, mini.parallel_eff
+    assert 3.0 <= (mbp.parallel_eff or 0) <= 4.0, mbp.parallel_eff
+    assert mini.parallel_eff <= 6.0 and mbp.parallel_eff <= 8.0  # max seen
+    agg = {
+        bid: s.decode_tps * s.parallel_eff
+        for bid, s in ((MINI, mini), (MBP, mbp))
+        if s.decode_tps and s.parallel_eff
+    }
+    assert agg[MBP] > 2 * agg[MINI], agg
+    for bid, (r1, slots) in _TRUE.items():
+        assert agg[bid] == pytest.approx(r1 * slots, rel=0.15), (bid, agg)
+
+
+def test_live_635_replay_then_bursts_never_stack_on_the_mini(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _replay_through_pool(monkeypatch)
+    est = RequestEstimate(prompt_tokens=PROMPT, max_tokens=OUT)
+    for size, (lo, hi) in ((6, (4, 5)), (6, (4, 5)), (10, (7, 8)), (6, (4, 5))):
+        picks: Counter[str] = Counter()
+        taken = []
+        for _ in range(size):
+            b = pool.select_backend(M, "least_load", estimate=est)
+            assert b is not None
+            pool.acquire(b)
+            taken.append(b)
+            picks[b.id] += 1
+        assert lo <= picks[MBP] <= hi, (size, picks)
+        for b in taken:
+            pool.release(b)

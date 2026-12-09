@@ -51,6 +51,10 @@ logger = logging.getLogger(__name__)
 CLOUD_IDLE_PROBE_S = 900.0
 # Session keys remembered for cache-warm affinity (LRU).
 SESSION_SERVED_MAX = 4096
+# A peer's heartbeat-reported load is a snapshot up to a heartbeat interval
+# (10 s default) old, re-applied on every refresh until the next one. Our
+# own requests that finished within this window may still be in it.
+PEER_REPORT_LAG_S = 15.0
 # acquire/release checkpoints kept per backend for mean_concurrency.
 CONCURRENCY_HISTORY = 512
 
@@ -184,6 +188,9 @@ class RouterPool:
         # that count double-counted and went stale between heartbeats (live:
         # a 6-way burst integrated to 18 and learned parallel_eff 10.9).
         self._own_in_flight: dict[str, int] = {}
+        # When our forwarded requests to each peer (by base_url) finished,
+        # to discount them from a lagging heartbeat report.
+        self._own_peer_done: dict[str, deque[float]] = {}
         # Session key -> backend this router last routed it to (LRU). Where
         # the conversation's prefix cache actually is; selection may run in
         # a worker thread, hence the lock.
@@ -235,7 +242,7 @@ class RouterPool:
                 # already counts our forwarded requests (as of the
                 # heartbeat). Our own live hops are a floor between
                 # heartbeats; adding them double-counted every request.
-                b.in_flight = max(b.in_flight, self._own_peer_hops.get(b.base_url, 0))
+                b.in_flight = self._peer_load(b.base_url, b.in_flight)
                 if existing is not None:
                     b.latency_ema_ms = existing.latency_ema_ms
                 # The rebuilt row's health defaults to "unknown", but the
@@ -357,6 +364,21 @@ class RouterPool:
                 return b
         return None
 
+    def _peer_load(self, base_url: str, reported: int) -> int:
+        """A peer row's load: its heartbeat report minus our own requests
+        that finished since it may have been taken, floored at our live
+        hops. (May briefly under-count others' load; never shows our own
+        finished work as a queue, which stacked bursts on the other peer.)"""
+        live = self._own_peer_hops.get(base_url, 0)
+        done = self._own_peer_done.get(base_url)
+        recent = 0
+        if done:
+            horizon = time.monotonic() - PEER_REPORT_LAG_S
+            while done and done[0] < horizon:
+                done.popleft()
+            recent = len(done)
+        return max(live, reported - recent)
+
     def _rebuilt_row(self, backend: Backend) -> Backend | None:
         """The pool's current row for ``backend`` when it is a different
         object: peer rows are replaced on every heartbeat, while a request
@@ -394,6 +416,10 @@ class RouterPool:
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = max(0, hops.get(backend.base_url, 0) - 1)
+            done = self._own_peer_done.get(backend.base_url)
+            if done is None:
+                done = self._own_peer_done[backend.base_url] = deque(maxlen=4096)
+            done.append(time.monotonic())
 
     def _conc_tick(self, backend_id: str, in_flight: int, now: float) -> None:
         hist = self._conc.get(backend_id)
