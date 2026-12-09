@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Build a .deb package for netllm (Linux amd64).
+#
+# Ships a standalone CPython with netllm installed into it (see
+# packaging/build_portable.py), so the package runs on any glibc distro without
+# a matching system Python and without builder paths baked into launchers.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -9,45 +13,35 @@ STAGE="${ROOT}/packaging/linux/stage"
 PKGROOT="${STAGE}/netllm_${VERSION}_${ARCH}"
 
 rm -rf "${STAGE}"
-mkdir -p "${PKGROOT}/usr/lib/netllm" "${PKGROOT}/usr/bin"
-mkdir -p "${PKGROOT}/usr/lib/systemd/user"
-mkdir -p "${PKGROOT}/DEBIAN"
+mkdir -p "${PKGROOT}/usr/bin" "${PKGROOT}/usr/lib/systemd/user" "${PKGROOT}/DEBIAN"
 
-uv sync --directory "${ROOT}"
-mkdir -p "${PKGROOT}/usr/lib/netllm"
-export UV_PROJECT_ENVIRONMENT="${PKGROOT}/usr/lib/netllm"
-uv sync --directory "${ROOT}" --no-dev --no-editable \
-  --python "${ROOT}/.venv/bin/python"
+bash "${ROOT}/packaging/linux/write-linux-tree.sh" "${PKGROOT}"
 
-cat >"${PKGROOT}/usr/bin/netllm" <<'EOF'
-#!/usr/bin/env bash
-exec /usr/lib/netllm/bin/netllm "$@"
-EOF
-chmod 755 "${PKGROOT}/usr/bin/netllm"
-
-install -m 644 "${ROOT}/packaging/linux/netllm.service" \
-  "${PKGROOT}/usr/lib/systemd/user/netllm.service"
-
-cat >"${PKGROOT}/DEBIAN/control" <<EOF
+INSTALLED_KB="$(du -sk "${PKGROOT}/usr" | cut -f1)"
+# Depends is deliberately empty of python3: the interpreter is bundled.
+cat >"${PKGROOT}/DEBIAN/control" <<CONTROL
 Package: netllm
 Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: ${ARCH}
+Installed-Size: ${INSTALLED_KB}
+Depends: libc6 (>= 2.17)
 Maintainer: netllm contributors
 Description: Mesh router for local LLM backends
- Depends: python3 (>= 3.11)
-EOF
+ netllm discovers local OpenAI-compatible inference servers and exposes a
+ unified router on port 11400 with LAN swarm support.
+CONTROL
 
-cat >"${PKGROOT}/DEBIAN/postinst" <<'EOF'
+cat >"${PKGROOT}/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
 set -e
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload || true
 fi
-EOF
+POSTINST
 chmod 755 "${PKGROOT}/DEBIAN/postinst"
 
 mkdir -p "${ROOT}/dist"
-dpkg-deb --build "${PKGROOT}" "${ROOT}/dist/netllm_${VERSION}_${ARCH}.deb"
+dpkg-deb --root-owner-group --build "${PKGROOT}" "${ROOT}/dist/netllm_${VERSION}_${ARCH}.deb"
 echo "Built ${ROOT}/dist/netllm_${VERSION}_${ARCH}.deb"

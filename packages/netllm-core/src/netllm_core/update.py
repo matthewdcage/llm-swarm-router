@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -289,13 +290,29 @@ def _asset_by_glob(
     return None
 
 
+def _linux_package_format() -> Literal["deb", "rpm"]:
+    """Which package format this machine installs: dpkg wins, then rpm.
+
+    The check used to prefer the .deb unconditionally, so a Fedora or RHEL
+    machine was handed a .deb with an `apt install` hint it cannot run. dpkg
+    is checked first because Debian-family systems sometimes carry `rpm` as a
+    tool, while RPM-family systems essentially never carry dpkg.
+    """
+    if shutil.which("dpkg"):
+        return "deb"
+    if shutil.which("rpm"):
+        return "rpm"
+    return "deb"
+
+
 def _linux_package_asset(
     assets: tuple[ReleaseAsset, ...], version: str
 ) -> ReleaseAsset | None:
     deb = _asset_by_name(assets, f"netllm_{version}_amd64.deb")
-    if deb is not None:
-        return deb
-    return _asset_by_glob(assets, "netllm-*.rpm") or _asset_by_glob(assets, "*.rpm")
+    rpm = _asset_by_glob(assets, "netllm-*.rpm") or _asset_by_glob(assets, "*.rpm")
+    if _linux_package_format() == "rpm":
+        return rpm or deb
+    return deb or rpm
 
 
 def select_asset(

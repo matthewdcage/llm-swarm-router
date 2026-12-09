@@ -66,6 +66,45 @@ def _linux_release(asset_name: str) -> GitHubReleaseInfo:
     )
 
 
+def _release_with_both_linux_packages() -> GitHubReleaseInfo:
+    return GitHubReleaseInfo(
+        version="0.5.3.0",
+        prerelease=False,
+        html_url="https://example/releases/tag/v0.5.3.0",
+        assets=(
+            ReleaseAsset("netllm_0.5.3.0_amd64.deb", 1, "https://example/deb"),
+            ReleaseAsset("netllm-0.5.3.0-1.x86_64.rpm", 1, "https://example/rpm"),
+        ),
+    )
+
+
+def _which_only(*tools: str):
+    return lambda name: f"/usr/bin/{name}" if name in tools else None
+
+
+@pytest.mark.parametrize(
+    ("tools", "expected", "hint"),
+    [
+        (("dpkg",), "netllm_0.5.3.0_amd64.deb", "sudo apt install"),
+        (("rpm",), "netllm-0.5.3.0-1.x86_64.rpm", "sudo dnf install"),
+        # Debian-family systems can carry the rpm tool; dpkg still decides.
+        (("dpkg", "rpm"), "netllm_0.5.3.0_amd64.deb", "sudo apt install"),
+        ((), "netllm_0.5.3.0_amd64.deb", "sudo apt install"),
+    ],
+)
+def test_linux_asset_matches_the_machines_package_format(
+    tools: tuple[str, ...], expected: str, hint: str
+) -> None:
+    """A Fedora/RHEL machine used to be handed the .deb and an apt hint."""
+    with (
+        patch("netllm_core.update.get_upgrade_channel", return_value="linux-systemd"),
+        patch("netllm_core.update.shutil.which", side_effect=_which_only(*tools)),
+    ):
+        info = select_asset(_release_with_both_linux_packages())
+    assert info["asset_name"] == expected
+    assert info["upgrade_hint"].startswith(hint)
+
+
 def test_linux_package_carries_the_command_that_installs_it() -> None:
     """The OS-package channels used to hand over a file and say nothing.
 
