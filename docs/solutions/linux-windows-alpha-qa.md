@@ -9,14 +9,14 @@ Validation for v0.2.2 alpha packaging and install paths.
 | pytest ubuntu-latest | Pass | After omlx provider + install_detect fixes |
 | pytest windows-latest | Pass | Same |
 | packaging-smoke Linux | CI | deb + rpm via `scripts/ci.sh packaging` |
-| packaging-smoke Windows | CI | zip + Scripts/netllm.exe verification |
+| packaging-smoke Windows | CI | unzip to a fresh dir, run `netllm.cmd`, agent `/health` (`packaging/scripts/smoke-windows-zip.ps1`) |
 | unified release.yml | CI | Parallel macOS + Linux + Windows on publish |
 
 ## Linux packaging (Docker ubuntu:24.04)
 
 | Step | Status | Notes |
 |------|--------|-------|
-| `uv sync --no-dev` into `/usr/lib/netllm` | Pass | Replaces deprecated `uv pip install --no-dev` |
+| Standalone CPython + locked pins into `/usr/lib/netllm/python` (`packaging/build_portable.py`) | Pass | Replaced the non-relocatable `uv sync` venv (broken on install through v0.5.2.0) |
 | `build-deb.sh` | Pass | `dist/netllm_0.2.2-ci_amd64.deb` produced |
 | `build-rpm.sh` | CI (x86_64) | RPM `BuildArch: x86_64`; use GitHub Actions ubuntu-latest (not aarch64 Docker) |
 | systemd user install (`emulate-user-install-linux.sh`) | Manual | Requires real Linux host with user systemd session |
@@ -25,7 +25,7 @@ Validation for v0.2.2 alpha packaging and install paths.
 
 | Step | Status | Notes |
 |------|--------|-------|
-| `build-zip.ps1` | CI | venv layout at zip root: `Scripts/netllm.exe` |
+| `build-zip.ps1` | CI | bundled `python\python.exe` + `netllm.cmd` (`-I -m netllm_cli`) |
 | `install-service.ps1` | Manual | Requires Admin PowerShell on Windows host |
 | `emulate-user-install-windows.ps1` | Manual | Full rehearsal on Windows VM |
 

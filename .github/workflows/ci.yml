@@ -130,25 +130,18 @@ jobs:
           enable-cache: true
       - name: Install Linux packaging tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y dpkg-dev rpm rsync
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev rpm
+      # Builds the packages, then installs and runs them (.deb on Ubuntu and
+      # .rpm on Fedora via docker; the zip unpacked to a fresh folder) up to a
+      # live /health. See packaging/scripts/smoke-*.
       - name: Packaging smoke
+        env:
+          NETLLM_REQUIRE_DOCKER_SMOKE: "1"
         run: |
           ver="$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
           export NETLLM_VERSION="${ver}.ci"
           bash scripts/ci.sh packaging
         shell: bash
-      - name: Verify zip contents
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $zip = Get-ChildItem dist/netllm-*-windows-x64.zip | Select-Object -First 1
-          Expand-Archive -Path $zip.FullName -DestinationPath dist/zip-check -Force
-          @('netllm.cmd', 'install-service.ps1') | ForEach-Object {
-            if (-not (Test-Path "dist/zip-check/$_")) { throw "missing $_ in zip" }
-          }
-          if (-not (Test-Path dist/zip-check/Scripts/netllm.exe)) {
-            throw 'missing Scripts/netllm.exe in zip'
-          }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

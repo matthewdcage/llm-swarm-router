@@ -44,9 +44,18 @@ sign_file() {
       --entitlements "$ENTITLEMENTS" \
       --sign "$IDENTITY" "$f"
   else
-    codesign --force --options runtime --timestamp \
-      --sign "$IDENTITY" "$f" 2>/dev/null \
-      || codesign --force --options runtime --sign "$IDENTITY" "$f"
+    # Retry rather than fall back to signing without --timestamp: the Apple
+    # notary service rejects any binary whose signature lacks a secure
+    # timestamp, so the old silent fallback turned a flaky timestamp server
+    # into a guaranteed notarization failure for the whole DMG.
+    local attempt
+    for attempt in 1 2 3; do
+      codesign --force --options runtime --timestamp \
+        --sign "$IDENTITY" "$f" && return 0
+      echo "codesign --timestamp failed for $f (attempt $attempt); retrying" >&2
+      sleep $((attempt * 5))
+    done
+    return 1
   fi
 }
 
