@@ -23,7 +23,7 @@ sudo dnf install ./netllm-0.5.3.0-1.x86_64.rpm
 
 The packages carry their own Python under `/usr/lib/netllm/python`, so no system Python is needed. They install on any x86_64 glibc distro (tested on Ubuntu 22.04/24.04, Debian 12, Fedora 41 and Rocky 9). Packages up to **v0.5.2.0** were broken: `netllm` failed with `required file not found` or `bad interpreter`, because the launcher named the CI build machine's path. Installing a newer package over one of those upgrades it in place.
 
-**Updates:** the dashboard's Preferences page (and `GET /netllm/v1/update/check`) shows when a newer release exists and links the right package for this machine (.deb where `dpkg` is present, otherwise .rpm), its SHA256, and the install command. Download it, then run that command and `systemctl --user restart netllm`.
+**Updates:** the dashboard's Preferences page (and `GET /netllm/v1/update/check`) shows when a newer release exists and links the right package for this machine (.deb where `dpkg` is present, otherwise .rpm), its SHA256, and the install command. Download it and run that command. It ends in `systemctl --user try-restart netllm`, because the package does not restart the user unit itself: until it restarts, a running agent keeps serving the old version. If you run `netllm serve` by hand instead, restart it yourself.
 
 Create config and enable the agent:
 

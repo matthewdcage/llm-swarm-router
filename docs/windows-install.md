@@ -33,7 +33,7 @@ Logs: `%LOCALAPPDATA%\netllm\logs\agent.log` (and service stdout).
 
 `install-service.ps1` adds the extracted folder (it holds `netllm.cmd`) to your user PATH. Open a **new** terminal after install so PATH updates apply.
 
-The zip carries its own Python (`python\python.exe`); no system Python is needed and the folder can live anywhere. Zips up to v0.5.2.0 shipped a venv whose launcher named the CI build machine's path, so `netllm` failed to start on every other PC. To upgrade from one of those, extract the new zip over the old folder and run `.\install-service.ps1` again: it removes the old `Scripts\`, `Lib\` and `pyvenv.cfg` and takes `Scripts\` off your PATH.
+The zip carries its own Python (`python\python.exe`); no system Python is needed and the folder can live anywhere. Zips up to v0.5.2.0 shipped a venv whose launcher named the CI build machine's path, so `netllm` failed to start on every other PC. **To upgrade**, stop `netllm serve` first (Windows locks the files of a running Python, so extracting over a running agent fails part-way), extract the new zip over the old folder, and run `.\install-service.ps1` again. The dashboard's Preferences page links the zip and its SHA256 when a newer release exists. From a v0.5.2.0 or older zip, re-running the script also matters: it removes the old `Scripts\`, `Lib\` and `pyvenv.cfg` and takes `Scripts\` off your PATH.
 
 ## Winget
 
