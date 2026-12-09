@@ -3,7 +3,7 @@
 Run the mesh router in a terminal with `netllm serve`.
 
 > **Known issue (F-34): the `NetllmAgent` Windows service does not start.**
-> `install-service.ps1` registers `netllm.exe serve` directly with `sc.exe`, but
+> `install-service.ps1` registers `python.exe -m netllm_cli serve` directly with `sc.exe`, but
 > a Win32 service must complete a Service Control Manager handshake
 > (`StartServiceCtrlDispatcher`) within ~30 seconds of launch, and netllm does
 > not implement one. Both `netllm start` and `sc start NetllmAgent` therefore
@@ -31,7 +31,9 @@ Logs: `%LOCALAPPDATA%\netllm\logs\agent.log` (and service stdout).
 
 **Status:** `netllm status` · dashboard http://127.0.0.1:11400/ui/
 
-`install-service.ps1` adds the package `Scripts\` folder (contains `netllm.exe`) to your user PATH. Open a **new** terminal after install so PATH updates apply.
+`install-service.ps1` adds the extracted folder (it holds `netllm.cmd`) to your user PATH. Open a **new** terminal after install so PATH updates apply.
+
+The zip carries its own Python (`python\python.exe`); no system Python is needed and the folder can live anywhere. Zips up to v0.5.2.0 shipped a venv whose launcher named the CI build machine's path, so `netllm` failed to start on every other PC. To upgrade from one of those, extract the new zip over the old folder and run `.\install-service.ps1` again: it removes the old `Scripts\`, `Lib\` and `pyvenv.cfg` and takes `Scripts\` off your PATH.
 
 ## Winget
 

@@ -84,7 +84,7 @@ final class UpdateController {
             release = await checker.latestRelease(userAgent: userAgent)
         }
         guard let release,
-              release.version.compare(currentVersion, options: .numeric) == .orderedDescending else {
+              VersionOrdering.compare(currentVersion, release.version) < 0 else {
             return
         }
         let destination = cachedDMGURL(for: release)
@@ -229,7 +229,10 @@ final class UpdateController {
             }
             return
         }
-        if release.version.compare(currentVersion, options: .numeric) != .orderedDescending {
+        // VersionOrdering, not String.compare(.numeric): the numeric compare
+        // reads 0.5.0rc1 as newer than 0.5.0 and disagrees with the agent's
+        // update check (tests/contract/version-ordering.json pins both).
+        if VersionOrdering.compare(currentVersion, release.version) >= 0 {
             if let preservedReady {
                 setState(.readyToInstall(localDMG: preservedReady.0, release: preservedReady.1))
             } else {

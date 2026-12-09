@@ -48,7 +48,7 @@ jobs:
 
   build-macos:
     needs: resolve-version
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       NETLLM_VERSION: ${{ needs.resolve-version.outputs.netllm_version }}
     steps:
@@ -76,12 +76,21 @@ jobs:
         if: env.CODESIGN_IDENTITY != ''
         run: bash packaging/scripts/codesign-mac-app.sh apps/netllm-mac/build/Stage/llm-swarm-router.app
       - run: bash packaging/scripts/create-dmg.sh
+      # Non-blocking so a notary rejection still ships the signed DMG (as was
+      # done by hand for v0.5.x) and the in-app updater keeps working: it strips
+      # quarantine on install, so updates do not need a stapled ticket. First
+      # installs do -- the warning below makes a failure visible on the run.
       - name: Notarize and staple DMG
+        id: notarize
+        continue-on-error: true
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: bash packaging/scripts/maybe-notarize-dmg.sh dist/llm-swarm-router.dmg
+      - name: Flag a DMG that shipped without notarization
+        if: steps.notarize.outcome == 'failure'
+        run: echo "::warning title=DMG not notarized::Notarization failed; the DMG is signed but first installs will hit Gatekeeper. See the Notarize step's notary log."
       - run: chmod +x packaging/scripts/write-sha256-sidecar.sh
       - run: |
           packaging/scripts/write-sha256-sidecar.sh dist/llm-swarm-router.dmg | tee dist/SHA256SUMS
@@ -117,6 +126,11 @@ jobs:
       - run: chmod +x packaging/linux/build-deb.sh packaging/linux/build-rpm.sh packaging/scripts/write-sha256-sidecar.sh
       - run: NETLLM_VERSION="$NETLLM_VERSION" packaging/linux/build-deb.sh
       - run: NETLLM_VERSION="$NETLLM_VERSION" packaging/linux/build-rpm.sh
+      # Gate the upload on the packages actually installing and running.
+      - name: Install and run the packages
+        env:
+          NETLLM_REQUIRE_DOCKER_SMOKE: "1"
+        run: bash packaging/scripts/smoke-linux-packages.sh
       - run: |
           packaging/scripts/write-sha256-sidecar.sh dist/*.deb dist/*.rpm | tee dist/SHA256SUMS
       - uses: actions/upload-artifact@v4
@@ -150,6 +164,9 @@ jobs:
           enable-cache: true
       - shell: pwsh
         run: ./packaging/windows/build-zip.ps1 -Version $env:NETLLM_VERSION
+      - name: Unzip and run the package
+        shell: pwsh
+        run: ./packaging/scripts/smoke-windows-zip.ps1
       - shell: pwsh
         run: |
           $zip = Get-ChildItem dist/netllm-*-windows-x64.zip | Select-Object -First 1
@@ -203,6 +220,11 @@ jobs:
           fi
           git commit -m "chore(homebrew): bump formula to ${RELEASE_TAG}"
           git push -u origin "$BRANCH"
-          gh pr create --base main --head "$BRANCH" \
+          # Fails when the repo setting "Allow GitHub Actions to create and
+          # approve pull requests" is off, which silently stranded the bumps for
+          # v0.5.1.0 and v0.5.2.0 on pushed branches. Say so on the run.
+          if ! gh pr create --base main --head "$BRANCH" \
             --title "chore(homebrew): bump formula to ${RELEASE_TAG}" \
-            --body "Automated Homebrew formula bump for ${RELEASE_TAG}. Merge to update the tap."
+            --body "Automated Homebrew formula bump for ${RELEASE_TAG}. Merge to update the tap."; then
+            echo "::warning title=Homebrew bump PR not opened::Branch $BRANCH is pushed; open the PR by hand: https://github.com/${GITHUB_REPOSITORY}/compare/main...$BRANCH (or enable Settings > Actions > Allow GitHub Actions to create pull requests)"
+          fi
