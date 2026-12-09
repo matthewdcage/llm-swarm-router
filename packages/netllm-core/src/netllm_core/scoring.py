@@ -106,15 +106,53 @@ class RequestEstimate:
     session_key: str = ""
 
 
+# Chat-template framing per message (role markers, separators), in chars.
+_MESSAGE_OVERHEAD_CHARS = 16
+# Tool schemas are rendered into the prompt, but far more compactly than
+# their JSON (keys repeat, quotes and braces are cheap tokens); counting
+# them in full overstated agent prompts and dropped nodes that fit.
+_TOOL_SCHEMA_WEIGHT = 0.5
+# A context check on a 4-chars/token guess: only drop a node when the
+# estimate exceeds its context by this margin.
+FIT_TOLERANCE = 1.15
+
+
 def _text_len(value: Any) -> int:
-    if value is None:
+    """Characters of *text* in a prompt field: string content, text parts,
+    tool-call arguments and tool results. Keys, roles, ids and JSON
+    punctuation are not counted (they cost far fewer tokens than chars/4)."""
+    if value is None or isinstance(value, bool):
         return 0
     if isinstance(value, str):
         return len(value)
+    if isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, Mapping):
+        total = 0
+        for key in ("content", "text", "input", "output", "arguments", "thinking"):
+            total += _text_len(value.get(key))
+        fn = value.get("function")
+        if isinstance(fn, Mapping):
+            total += _text_len(fn.get("arguments"))
+        total += _text_len(value.get("tool_calls"))
+        if "role" in value:
+            total += _MESSAGE_OVERHEAD_CHARS
+        return total
+    if isinstance(value, (list, tuple)):
+        return sum(_text_len(item) for item in value)
+    return 0
+
+
+def _tools_len(value: Any) -> int:
+    if not value:
+        return 0
     try:
-        return len(json.dumps(value, ensure_ascii=False, default=str))
+        compact = json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), default=str
+        )
     except (TypeError, ValueError):
         return 0
+    return int(len(compact) * _TOOL_SCHEMA_WEIGHT)
 
 
 def estimate_request(payload: Mapping[str, Any] | None) -> RequestEstimate:
@@ -122,8 +160,9 @@ def estimate_request(payload: Mapping[str, Any] | None) -> RequestEstimate:
     if not isinstance(payload, Mapping):
         return RequestEstimate()
     chars = 0
-    for key in ("messages", "input", "prompt", "system", "tools"):
+    for key in ("messages", "input", "prompt", "system", "instructions"):
         chars += _text_len(payload.get(key))
+    chars += _tools_len(payload.get("tools"))
     max_tokens = None
     for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
         value = payload.get(key)
@@ -244,7 +283,7 @@ def expected_output(states: Sequence[ModelState], max_tokens: int | None) -> int
 
 def _fits(cand: ScoreCandidate, need_tokens: int) -> bool:
     ctx = [s.context_len for s in cand.states if s.context_len]
-    return not ctx or max(ctx) >= need_tokens
+    return not ctx or max(ctx) * FIT_TOLERANCE >= need_tokens
 
 
 def _installed(cand: ScoreCandidate) -> bool:

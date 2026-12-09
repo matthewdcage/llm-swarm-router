@@ -378,3 +378,52 @@ def test_eta_local_first_retry_keeps_scoring() -> None:
         M, "local_first", 2, None, exclude_ids={"local"}
     )
     assert legacy.id == "peer:slow", "legacy failover is positional"
+
+
+def test_estimate_counts_text_not_json_framing() -> None:
+    """Keys, quotes and ids are not prompt tokens; tool schemas count at a
+    discount (live review: agent prompts were overstated and filter_fit
+    dropped nodes whose context would fit)."""
+    text = "y" * 4000
+    plain = estimate_request({"messages": [{"role": "user", "content": text}]})
+    parts = estimate_request(
+        {
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": text}]},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_" + "z" * 40,
+                            "type": "function",
+                            "function": {"name": "f", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    assert 1000 <= plain.prompt_tokens <= 1010
+    assert parts.prompt_tokens - plain.prompt_tokens < 15, "ids/keys not counted"
+    schema = {
+        "type": "function",
+        "function": {"name": "f", "parameters": {"x": "y" * 800}},
+    }
+    with_tools = estimate_request(
+        {"messages": [{"role": "user", "content": text}], "tools": [schema]}
+    )
+    assert 0 < with_tools.prompt_tokens - plain.prompt_tokens < 150
+
+
+def test_fit_tolerance_keeps_a_borderline_node() -> None:
+    from netllm_core.model_state import ModelState
+    from netllm_core.scoring import FIT_TOLERANCE
+
+    st = ModelState(backend_id="o", model="m", context_len=32768)
+    cand = ScoreCandidate(backend=_b("o"), states=[st])
+    near = RequestEstimate(prompt_tokens=33000, max_tokens=1)
+    far = RequestEstimate(prompt_tokens=int(32768 * FIT_TOLERANCE) + 10, max_tokens=1)
+    other = ScoreCandidate(backend=_b("p"))
+    assert [c.backend.id for c in filter_fit([cand, other], near)] == ["o", "p"]
+    assert [c.backend.id for c in filter_fit([cand, other], far)] == ["p"]

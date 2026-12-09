@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import time
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from typing import Any
 
 from netllm_core.capabilities import model_capability
@@ -44,6 +46,11 @@ from netllm_core.scoring import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Background health refresh skips cloud rows idle longer than this.
+CLOUD_IDLE_PROBE_S = 900.0
+# Session keys remembered for cache-warm affinity (LRU).
+SESSION_SERVED_MAX = 4096
 
 # Defaults; per-pool values come from [routing] config.
 HEALTH_TTL_S = 30.0
@@ -159,6 +166,13 @@ class RouterPool:
         # loop (refresh_stale_health), so selection never blocks on a
         # probe. Rows with no entry at all are still probed on first use.
         self.serve_stale_health = False
+        # monotonic time each backend last took a request (acquire).
+        self._last_used: dict[str, float] = {}
+        # Session key -> backend this router last routed it to (LRU). Where
+        # the conversation's prefix cache actually is; selection may run in
+        # a worker thread, hence the lock.
+        self._session_served: OrderedDict[str, str] = OrderedDict()
+        self._session_lock = threading.Lock()
         self.sticky_yields = 0
 
     def _prune_model_state(self) -> None:
@@ -329,6 +343,7 @@ class RouterPool:
         """Count a request as in flight on this backend."""
         backend.in_flight += 1
         self.last_activity = time.monotonic()
+        self._last_used[backend.id] = self.last_activity
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = hops.get(backend.base_url, 0) + 1
@@ -424,18 +439,45 @@ class RouterPool:
         """Probe every enabled row whose entry is missing or stale.
 
         Blocking (sync probes): the agent runs it in a worker thread from
-        its background loop. Returns the number of rows probed.
+        its background loop. Returns the number of rows probed. Cloud rows
+        are skipped unless they took a request in the last
+        CLOUD_IDLE_PROBE_S: an idle mesh must not poll every provider's
+        /models every health_ttl_s (~17k calls a day for six providers).
+        An idle cloud row keeps its last status (and stays a candidate);
+        once used, the next pass refreshes it.
         """
         now = time.monotonic()
         probed = 0
         for b in list(self._backends):
             if not b.enabled:
                 continue
+            if b.cloud_provider and (
+                now - self._last_used.get(b.id, float("-inf")) > CLOUD_IDLE_PROBE_S
+            ):
+                continue
             cached = self._health_cache.get(b.cache_key())
             if cached is None or now - cached.last_check >= self._freshness_s(cached):
-                self.is_healthy(b, force_refresh=True)
                 probed += 1
+                try:
+                    self.is_healthy(b, force_refresh=True)
+                except Exception as exc:
+                    # One bad row (key resolution, a probe bug) must not
+                    # abort the pass: under serve_stale_health every row
+                    # after it would keep its cached status forever, a dead
+                    # engine included. Treat the failure as offline.
+                    logger.warning("health refresh failed for %s: %s", b.id, exc)
+                    self._record_probe_error(b, exc)
         return probed
+
+    def _record_probe_error(self, backend: Backend, exc: Exception) -> None:
+        now, now_epoch = time.monotonic(), time.time()
+        self._health_cache[backend.cache_key()] = _HealthEntry(
+            last_check=now, online=False, failures=0, last_check_epoch_s=now_epoch
+        )
+        backend.health.status = "error"
+        backend.health.detail = f"health refresh failed: {exc}"[:200]
+        backend.health.last_check = now
+        backend.health.last_check_epoch_s = now_epoch
 
     def _freshness_s(self, entry: _HealthEntry) -> float:
         """Offline entries re-probe sooner than the healthy TTL so a
@@ -999,19 +1041,33 @@ class RouterPool:
         *,
         sticky_id: str | None = None,
     ) -> Backend | None:
-        if sticky_id is None and estimate.session_key and len(inputs) > 1:
-            # Rendezvous placement over the candidates that survived the
-            # hard filters: membership changes only remap the keys whose
-            # top-scoring node came or went.
-            key = estimate.session_key
-            owner = max(inputs, key=lambda c: _hrw_score(key, c.backend.id))
+        key = estimate.session_key
+        served_by = self._session_served_by(key) if key else None
+        cache_warm = False
+        if sticky_id is None and key and len(inputs) > 1:
+            # The node that last served this key holds its prefix cache, so
+            # it is the sticky node; a key never served here falls back to
+            # rendezvous placement over the candidates that survived the
+            # hard filters (membership changes only remap the keys whose
+            # top-scoring node came or went).
+            served = next((c for c in inputs if c.backend.id == served_by), None)
+            owner = served or max(inputs, key=lambda c: _hrw_score(key, c.backend.id))
             if sticky_eligible(owner, inputs):
                 sticky_id = owner.backend.id
+                cache_warm = owner is served
             else:
                 # Over its load bound, offline or cold: no affinity this
-                # turn (plain ETA decides). The key keeps hashing to the
-                # same owner, so affinity resumes once it has headroom.
+                # turn (plain ETA decides). Affinity resumes once the node
+                # has headroom.
                 self.sticky_yields += 1
+        elif sticky_id is not None:
+            cache_warm = sticky_id == served_by
+        if not cache_warm and estimate.cached_prefix_tokens:
+            # A derived key (model + system + first message) can collide
+            # across unrelated conversations with the same boilerplate
+            # opening, so the cached-prefix discount applies only where this
+            # router actually sent that key before.
+            estimate = replace(estimate, cached_prefix_tokens=0)
         scored = score_candidates(
             inputs, estimate, strategy=strategy, sticky_id=sticky_id
         )
@@ -1035,6 +1091,8 @@ class RouterPool:
                 # instead of always favouring the first (local) row.
                 pick = tied[self._round_robin_idx % len(tied)]
                 self._round_robin_idx += 1
+        if key:
+            self._note_session_served(key, pick.backend.id)
         self.eta_decisions += 1
         self.last_eta_decision = {
             "backend_id": pick.backend.id,
@@ -1046,6 +1104,17 @@ class RouterPool:
             "candidates": {s.backend.id: round(s.eta_s, 3) for s in scored},
         }
         return pick.backend
+
+    def _session_served_by(self, key: str) -> str | None:
+        with self._session_lock:
+            return self._session_served.get(key)
+
+    def _note_session_served(self, key: str, backend_id: str) -> None:
+        with self._session_lock:
+            self._session_served[key] = backend_id
+            self._session_served.move_to_end(key)
+            while len(self._session_served) > SESSION_SERVED_MAX:
+                self._session_served.popitem(last=False)
 
     @property
     def mesh_coordinator_enabled(self) -> bool:

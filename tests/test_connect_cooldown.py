@@ -85,3 +85,30 @@ async def test_warm_peer_health_probes_unknown_peer() -> None:
     assert probe.call_count == 1, "fresh cache entries are left alone"
     peer = svc.pool.backend_by_id("peer:mbp")
     assert peer.health.status == "online" and peer.health.last_check_epoch_s
+
+
+def test_sole_candidate_is_still_tried_after_a_refused_connect() -> None:
+    """Review nit: a local engine that refuses once during a 1 s restart
+    must not make its models unroutable for offline_retry_s. Candidacy
+    falls back to offline rows when nothing is healthy, so the next request
+    still tries it (pinned under both scorers)."""
+    from unittest.mock import patch
+
+    from netllm_core.models import Backend, BackendHealth
+    from netllm_core.pool import RouterPool
+
+    online = {"status": "online", "models": ["m"], "model_count": 1}
+    for scoring in ("legacy", "eta"):
+        pool = RouterPool()
+        b = Backend(
+            id="omlx",
+            base_url="http://omlx:1/v1",
+            health=BackendHealth(models=["m"], status="online"),
+        )
+        pool.set_backends([b])
+        with patch("netllm_core.pool.probe_openai_compat_sync", return_value=online):
+            pool.is_healthy(b)
+            pool.mark_failure(b, connect_error=True)
+            assert b.health.status == "offline"
+            got = pool.select_backend("m", "least_load", scoring=scoring)
+        assert got is not None and got.id == "omlx", scoring

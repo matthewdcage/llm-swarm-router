@@ -28,6 +28,7 @@ fields it knows and ignores the rest; absent keys mean unknown.
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, fields, replace
@@ -170,33 +171,44 @@ class ModelStateStore:
         self._rows: dict[tuple[str, str], ModelState] = {}
         # Router-measured round trip to a peer agent, ms (EWMA).
         self.rtt_ms: dict[str, float] = {}
+        # Health probes run in worker threads (pool.refresh_stale_health via
+        # asyncio.to_thread) and write RTT here, while the event loop prunes
+        # and serialises the store. Every method takes this lock and every
+        # read iterates a snapshot, so a thread inserting a key can never
+        # raise "dictionary changed size during iteration" on a request.
+        self._lock = threading.RLock()
 
     # -- reads -----------------------------------------------------------
 
     def get(self, backend_id: str, model: str) -> ModelState | None:
-        return self._rows.get((backend_id, model))
+        with self._lock:
+            return self._rows.get((backend_id, model))
 
     def rows_for(self, backend_id: str) -> list[ModelState]:
-        return [r for (bid, _), r in self._rows.items() if bid == backend_id]
+        with self._lock:
+            return [r for (bid, _), r in self._rows.items() if bid == backend_id]
 
     def all_rows(self) -> list[ModelState]:
-        return list(self._rows.values())
+        with self._lock:
+            return list(self._rows.values())
 
     def __len__(self) -> int:
-        return len(self._rows)
+        with self._lock:
+            return len(self._rows)
 
     # -- writes ----------------------------------------------------------
 
     def upsert(self, state: ModelState) -> ModelState:
-        existing = self._rows.get(state.key)
-        if existing is None:
-            if not state.updated_epoch_s:
-                state.updated_epoch_s = time.time()
-            self._rows[state.key] = state
-            return state
-        existing.merge(state)
-        existing.updated_epoch_s = state.updated_epoch_s or time.time()
-        return existing
+        with self._lock:
+            existing = self._rows.get(state.key)
+            if existing is None:
+                if not state.updated_epoch_s:
+                    state.updated_epoch_s = time.time()
+                self._rows[state.key] = state
+                return state
+            existing.merge(state)
+            existing.updated_epoch_s = state.updated_epoch_s or time.time()
+            return existing
 
     def apply_probe(
         self, backend_id: str, rows: Iterable[ModelState], *, authoritative: bool
@@ -207,16 +219,17 @@ class ModelStateStore:
         (Ollama ``/api/ps``, LM Studio ``/api/v0/models``): a model they no
         longer list is no longer loaded. Partial probes only add facts.
         """
-        seen: set[str] = set()
-        for row in rows:
-            row.backend_id = backend_id
-            row.source = row.source or "probe"
-            seen.add(row.model)
-            self.upsert(row)
-        if authoritative:
-            for state in self.rows_for(backend_id):
-                if state.model not in seen and state.loaded:
-                    state.loaded = False
+        with self._lock:
+            seen: set[str] = set()
+            for row in rows:
+                row.backend_id = backend_id
+                row.source = row.source or "probe"
+                seen.add(row.model)
+                self.upsert(row)
+            if authoritative:
+                for state in self.rows_for(backend_id):
+                    if state.model not in seen and state.loaded:
+                        state.loaded = False
 
     def observe(
         self,
@@ -235,47 +248,56 @@ class ModelStateStore:
         means no prefill rate and decode is taken over total latency only
         when the prompt is small enough not to dominate it.
         """
-        state = self._rows.get((backend_id, model))
-        if state is None:
-            state = ModelState(backend_id=backend_id, model=model, engine=engine)
-            self._rows[state.key] = state
-        elif engine and not state.engine:
-            state.engine = engine
-        latency_s = max(0.0, float(latency_s))
-        if ttft_s is not None and ttft_s >= 0:
-            state.ttft_ms = _ewma(state.ttft_ms, ttft_s * 1000.0)
-            if prompt_tokens >= _MIN_TOKENS_FOR_RATE and ttft_s > _MIN_SECONDS_FOR_RATE:
-                state.prefill_tps = _ewma(state.prefill_tps, prompt_tokens / ttft_s)
-            gen_s = latency_s - ttft_s
-            if (
+        with self._lock:
+            state = self._rows.get((backend_id, model))
+            if state is None:
+                state = ModelState(backend_id=backend_id, model=model, engine=engine)
+                self._rows[state.key] = state
+            elif engine and not state.engine:
+                state.engine = engine
+            latency_s = max(0.0, float(latency_s))
+            if ttft_s is not None and ttft_s >= 0:
+                state.ttft_ms = _ewma(state.ttft_ms, ttft_s * 1000.0)
+                if (
+                    prompt_tokens >= _MIN_TOKENS_FOR_RATE
+                    and ttft_s > _MIN_SECONDS_FOR_RATE
+                ):
+                    state.prefill_tps = _ewma(state.prefill_tps, prompt_tokens / ttft_s)
+                gen_s = latency_s - ttft_s
+                if (
+                    completion_tokens >= _MIN_TOKENS_FOR_RATE
+                    and gen_s > _MIN_SECONDS_FOR_RATE
+                ):
+                    state.decode_tps = _ewma(
+                        state.decode_tps, completion_tokens / gen_s
+                    )
+            elif (
                 completion_tokens >= _MIN_TOKENS_FOR_RATE
-                and gen_s > _MIN_SECONDS_FOR_RATE
+                and latency_s > _MIN_SECONDS_FOR_RATE
+                and prompt_tokens <= completion_tokens
             ):
-                state.decode_tps = _ewma(state.decode_tps, completion_tokens / gen_s)
-        elif (
-            completion_tokens >= _MIN_TOKENS_FOR_RATE
-            and latency_s > _MIN_SECONDS_FOR_RATE
-            and prompt_tokens <= completion_tokens
-        ):
-            state.decode_tps = _ewma(state.decode_tps, completion_tokens / latency_s)
-        if completion_tokens > 0:
-            state.output_tokens_ewma = int(
-                round(_ewma(state.output_tokens_ewma, float(completion_tokens)))
-            )
-        # A request that succeeded proves the model is installed, and (at
-        # least for now) resident.
-        state.installed = True
-        state.loaded = True
-        state.samples += 1
-        state.updated_epoch_s = time.time()
-        if "passive" not in state.source.split("+"):
-            state.source = "+".join(s for s in (state.source, "passive") if s)
-        return state
+                state.decode_tps = _ewma(
+                    state.decode_tps, completion_tokens / latency_s
+                )
+            if completion_tokens > 0:
+                state.output_tokens_ewma = int(
+                    round(_ewma(state.output_tokens_ewma, float(completion_tokens)))
+                )
+            # A request that succeeded proves the model is installed, and (at
+            # least for now) resident.
+            state.installed = True
+            state.loaded = True
+            state.samples += 1
+            state.updated_epoch_s = time.time()
+            if "passive" not in state.source.split("+"):
+                state.source = "+".join(s for s in (state.source, "passive") if s)
+            return state
 
     def observe_rtt(self, backend_id: str, rtt_ms: float) -> None:
-        if rtt_ms < 0 or math.isnan(rtt_ms):
-            return
-        self.rtt_ms[backend_id] = _ewma(self.rtt_ms.get(backend_id), float(rtt_ms))
+        with self._lock:
+            if rtt_ms < 0 or math.isnan(rtt_ms):
+                return
+            self.rtt_ms[backend_id] = _ewma(self.rtt_ms.get(backend_id), float(rtt_ms))
 
     def set_peer_rows(self, backend_id: str, rows: Iterable[ModelState]) -> None:
         """Replace a peer's heartbeat-reported rows.
@@ -284,36 +306,43 @@ class ModelStateStore:
         observations of forwards to it are kept on the same key as a
         fallback (an older peer sends no rows at all).
         """
-        incoming = best_row_per_model(rows)
-        for state in self.rows_for(backend_id):
-            if state.model not in incoming and "passive" not in state.source:
-                del self._rows[state.key]
-        for model, original in incoming.items():
-            # Copy: the PeerRecord keeps its own list, and passive
-            # observations must never write into a peer's report.
-            row = replace(original, backend_id=backend_id, source="peer")
-            existing = self._rows.get((backend_id, model))
-            if existing is not None and "passive" in existing.source:
-                existing.merge(row)
-                continue
-            self._rows[(backend_id, model)] = row
+        with self._lock:
+            incoming = best_row_per_model(rows)
+            for state in self.rows_for(backend_id):
+                if state.model not in incoming and "passive" not in state.source:
+                    del self._rows[state.key]
+            for model, original in incoming.items():
+                # Copy: the PeerRecord keeps its own list, and passive
+                # observations must never write into a peer's report.
+                row = replace(original, backend_id=backend_id, source="peer")
+                existing = self._rows.get((backend_id, model))
+                if existing is not None and "passive" in existing.source:
+                    existing.merge(row)
+                    continue
+                self._rows[(backend_id, model)] = row
+
+    def rtt_snapshot(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self.rtt_ms)
 
     def prune(self, keep_backend_ids: set[str]) -> None:
-        for key in [k for k in self._rows if k[0] not in keep_backend_ids]:
-            del self._rows[key]
-        for bid in [b for b in self.rtt_ms if b not in keep_backend_ids]:
-            del self.rtt_ms[bid]
+        with self._lock:
+            for key in [k for k in self._rows if k[0] not in keep_backend_ids]:
+                del self._rows[key]
+            for bid in [b for b in self.rtt_ms if b not in keep_backend_ids]:
+                del self.rtt_ms[bid]
 
     # -- wire ------------------------------------------------------------
 
     def to_wire(self, backend_ids: set[str]) -> dict[str, Any]:
         """Heartbeat block for this node's *local* rows only (no echo)."""
-        rows = [r for r in self._rows.values() if r.backend_id in backend_ids]
-        rows.sort(key=lambda r: (not r.loaded, r.backend_id, r.model))
-        return {
-            "v": MODEL_STATE_WIRE_VERSION,
-            "rows": [r.to_wire() for r in rows[:MAX_MODEL_STATE_ROWS]],
-        }
+        with self._lock:
+            rows = [r for r in self._rows.values() if r.backend_id in backend_ids]
+            rows.sort(key=lambda r: (not r.loaded, r.backend_id, r.model))
+            return {
+                "v": MODEL_STATE_WIRE_VERSION,
+                "rows": [r.to_wire() for r in rows[:MAX_MODEL_STATE_ROWS]],
+            }
 
 
 def _coerce_int(value: Any) -> int | None:
