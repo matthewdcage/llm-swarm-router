@@ -29,5 +29,17 @@ ln -s /Applications "$LAYOUT/Applications"
 mkdir -p "$OUT_DIR"
 rm -f "$DMG"
 hdiutil create -volname "$VOL_NAME" -srcfolder "$LAYOUT" -ov -format UDZO "$DMG"
+
+# Sign the DMG container itself when a Developer ID identity is available
+# (release.yml after import-codesign-cert.sh, local-notarized-dmg.sh). An
+# unsigned DMG is notarizable, but `spctl -a -t open --context
+# context:primary-signature` rejects it with "no usable signature", and Apple
+# recommends signing the disk image before notarization. Ad-hoc/dev DMGs
+# (CODESIGN_IDENTITY unset) stay unsigned.
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+  echo "==> Signing DMG with: $CODESIGN_IDENTITY"
+  codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG"
+  codesign --verify --strict --verbose=2 "$DMG"
+fi
 echo "Created $DMG"
 echo "User flow: open DMG → drag $APP_NAME to Applications → launch from Applications"
