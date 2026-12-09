@@ -9,6 +9,7 @@ Build scripts and artifacts for macOS (venvstacks layers + DMG), Linux (deb/rpm)
 | Path | Role |
 |------|------|
 | `build.py` | venvstacks export, fingerprint |
+| `build_portable.py` | Standalone-CPython runtime for the Linux packages and Windows zip |
 | `_export/` | Python layer tree for Swift embed (generated) |
 | `linux/` | deb/rpm staging; `install-ollama-concurrency.sh` (Ollama parallel queue); `install-swarm-firewall.sh` (ufw/firewalld LAN `:11400` + mDNS) |
 | `windows/` | zip + winget metadata |
@@ -27,6 +28,8 @@ Build scripts and artifacts for macOS (venvstacks layers + DMG), Linux (deb/rpm)
 | `notarize-dmg.sh` | Submit DMG to Apple + staple |
 | `maybe-notarize-dmg.sh` | Notarize when Apple secrets present (CI) |
 | `local-notarized-dmg.sh` | Maintainer one-shot: build → sign → DMG → notarize → SHA256 sidecar |
+| `smoke-linux-packages.sh` | Install + run .deb/.rpm in clean containers (CI + release gate) |
+| `smoke-windows-zip.ps1` | Unzip + run the Windows zip to `/health` (CI + release gate) |
 
 Index: [README.md](README.md). macOS app bundle: [../apps/netllm-mac/Scripts/build.sh](../apps/netllm-mac/Scripts/build.sh). Signing setup: [../docs/macos-code-signing.md](../docs/macos-code-signing.md).
 
@@ -38,6 +41,9 @@ Index: [README.md](README.md). macOS app bundle: [../apps/netllm-mac/Scripts/bui
 - End-user DMG install/upgrade: bundled `macos-app-install.sh` + co-located `mount-dmg.sh`; repo `scripts/upgrade-mac-app.sh` wraps the same installer for maintainers only
 - Release workflow renames DMG to `llm-swarm-router.dmg`
 - Linux/Windows alpha artifacts include systemd/service install paths documented in platform docs
+- **Linux/Windows packages are self-contained:** `build_portable.py` installs a uv-managed standalone CPython and installs `uv export --frozen` pins into it. The .deb/.rpm (`linux/write-linux-tree.sh` → `/usr/lib/netllm/python`) and the zip (`python\`) launch `python -I -m netllm_cli`. Never ship a venv or any generated console script: both embed the builder's absolute paths, and that broke every package up to v0.5.2.0. `build_portable.py` deletes every launcher the install adds.
+- **Packaging smoke installs and runs the artifacts:** `scripts/smoke-linux-packages.sh` (relocated run, then the .deb on Ubuntu and .rpm on Fedora via docker, up to `/health`) and `scripts/smoke-windows-zip.ps1` (unzip to a fresh dir, `/health`). `release.yml` gates uploads on them. A check that only tests a file exists in `dist/` does not count.
+- Notarization in `release.yml` is non-blocking (`continue-on-error` plus a run warning) so a rejected DMG still ships signed. `notarize-dmg.sh` prints Apple's notary log on rejection. `codesign-mac-app.sh` retries `--timestamp` and never signs without it.
 - Do not commit `_build/`, `_export/` churn unless intentional lock/export updates
 
 ## Work Guidance
@@ -68,4 +74,4 @@ Details: [../docs/ci-and-release.md](../docs/ci-and-release.md).
 
 Platform subfolders are build outputs and scripts; no nested AGENTS.md unless ownership splits by OS team.
 
-Updated: 2026-12-09 (local-notarized-dmg honours CODESIGN_IDENTITY, team-matched cert, sidecar)
+Updated: 2026-12-09 (self-contained Linux/Windows packages, install-and-run smoke, notary log, macos-15 runners; local-notarized-dmg honours CODESIGN_IDENTITY, team-matched cert, sidecar)

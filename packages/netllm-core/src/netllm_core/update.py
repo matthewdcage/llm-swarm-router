@@ -360,7 +360,7 @@ def _asset_by_glob(
 _LINUX_PACKAGE_ARCHES = frozenset({"x86_64", "amd64"})
 
 
-def _linux_package_format() -> str:
+def _linux_package_format() -> Literal["deb", "rpm"]:
     """'deb' or 'rpm' — which package this host's package manager installs.
 
     The selector used to return the .deb whenever one was attached (always),

@@ -4,35 +4,34 @@ Release:        @RELEASE@%{?dist}
 Summary:        Mesh router for local LLM backends
 License:        MIT
 URL:            https://github.com/matthewdcage/llm-swarm-router
-Source0:        netllm-%{version}.tar.gz
+Source0:        netllm-root-%{version}.tar.gz
 BuildArch:      x86_64
-Requires:        python3 >= 3.11
+# The tree is prebuilt by build-rpm.sh and bundles its own CPython
+# (packaging/build_portable.py). rpm must not scan it for dependencies (it
+# would demand python(abi) and libpython from the host), nor run the brp
+# post-install passes (bytecompile with the host python, strip, shebang
+# mangling) over a relocatable interpreter it did not build.
+AutoReqProv:    no
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%define _build_id_links none
 
 %description
 netllm discovers local OpenAI-compatible inference servers and exposes a
 unified router on port 11400 with LAN swarm support.
 
 %prep
-%setup -q
+%setup -q -c -n netllm-root-%{version}
 
 %build
-uv sync
-mkdir -p usr/lib/netllm
-export UV_PROJECT_ENVIRONMENT="${PWD}/usr/lib/netllm"
-uv sync --no-dev --no-editable --python .venv/bin/python
+# Prebuilt: see packaging/linux/write-linux-tree.sh.
 
 %install
-mkdir -p %{buildroot}/usr/bin
-mkdir -p %{buildroot}/usr/lib/systemd/user
-cp -a usr/lib/netllm %{buildroot}/usr/lib/
-cat > %{buildroot}/usr/bin/netllm << 'EOF'
-#!/usr/bin/env bash
-exec /usr/lib/netllm/bin/netllm "$@"
-EOF
-chmod 755 %{buildroot}/usr/bin/netllm
-install -m 644 packaging/linux/netllm.service %{buildroot}/usr/lib/systemd/user/netllm.service
+mkdir -p %{buildroot}
+cp -a usr %{buildroot}/
 
 %files
+%defattr(-,root,root,-)
 /usr/bin/netllm
 /usr/lib/netllm
 /usr/lib/systemd/user/netllm.service

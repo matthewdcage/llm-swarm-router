@@ -110,6 +110,8 @@ run_packaging() {
         echo "error: no .rpm in dist/" >&2
         exit 1
       }
+      # Install and run them, not just check they exist (see the script).
+      bash packaging/scripts/smoke-linux-packages.sh
       ;;
     MINGW*|MSYS*|CYGWIN*|Windows*)
       pwsh -NoProfile -File packaging/windows/build-zip.ps1 -Version "$version"
@@ -117,6 +119,7 @@ run_packaging() {
         echo "error: no windows zip in dist/" >&2
         exit 1
       }
+      pwsh -NoProfile -File packaging/scripts/smoke-windows-zip.ps1
       ;;
     Darwin)
       echo "packaging smoke on macOS: build windows zip layout skipped; run on Linux/Windows CI"
