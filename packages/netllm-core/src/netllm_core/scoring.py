@@ -47,6 +47,8 @@ __all__ = [
     "DECODE_PRIOR_TPS",
     "ETA_STRATEGIES",
     "PREFILL_PRIOR_TPS",
+    "STICKY_RATIO",
+    "STICKY_SLACK_S",
     "ScoreCandidate",
     "ScoredCandidate",
     "RequestEstimate",
@@ -64,6 +66,10 @@ DEFAULT_EXPECTED_OUTPUT = 256
 OUTPUT_EWMA_HEADROOM = 1.5
 MIN_PASSIVE_SAMPLES = 5
 SUBSTITUTE_PENALTY_S = 30.0
+# Item 3 hysteresis: keep the sticky node while
+# eta_sticky <= eta_best × STICKY_RATIO + STICKY_SLACK_S.
+STICKY_RATIO = 1.5
+STICKY_SLACK_S = 2.0
 # Above this prompt size the long-prompt benchmark rate is the better guide
 # (prefill throughput is not linear in length).
 LONG_PROMPT_THRESHOLD = 1024

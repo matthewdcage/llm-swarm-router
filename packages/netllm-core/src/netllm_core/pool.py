@@ -34,6 +34,8 @@ from netllm_core.models import (
 )
 from netllm_core.scoring import (
     ETA_STRATEGIES,
+    STICKY_RATIO,
+    STICKY_SLACK_S,
     RequestEstimate,
     ScoreCandidate,
     filter_fit,
@@ -145,6 +147,11 @@ class RouterPool:
         self.scoring = "legacy"
         self.eta_decisions = 0
         self.last_eta_decision: dict[str, Any] | None = None
+        # Item 3: ETA picks that kept a conversation's sticky node vs. ones
+        # that yielded because it was much slower (full nodes are filtered
+        # out by the caps before scoring and never count as either).
+        self.sticky_hits = 0
+        self.sticky_yields = 0
 
     def _prune_model_state(self) -> None:
         self.model_state.prune({b.id for b in self._backends})
@@ -948,20 +955,37 @@ class RouterPool:
         *,
         sticky_id: str | None = None,
     ) -> Backend | None:
+        if sticky_id is None and estimate.session_key and len(inputs) > 1:
+            # Rendezvous placement over the candidates that survived the
+            # hard filters: membership changes only remap the keys whose
+            # top-scoring node came or went.
+            key = estimate.session_key
+            sticky_id = max(
+                inputs, key=lambda c: _hrw_score(key, c.backend.id)
+            ).backend.id
         scored = score_candidates(
             inputs, estimate, strategy=strategy, sticky_id=sticky_id
         )
         if not scored:
             return None
         best_eta = min(s.eta_s for s in scored)
-        tied = [s for s in scored if s.eta_s - best_eta <= 1e-6]
-        if len(tied) == 1:
-            pick = tied[0]
+        sticky = next((s for s in scored if s.backend.id == sticky_id), None)
+        if sticky is not None and sticky.eta_s <= (
+            best_eta * STICKY_RATIO + STICKY_SLACK_S
+        ):
+            pick = sticky
+            self.sticky_hits += 1
         else:
-            # Same fairness rule as least_load: exact ties rotate instead of
-            # always favouring the first (local) row.
-            pick = tied[self._round_robin_idx % len(tied)]
-            self._round_robin_idx += 1
+            if sticky is not None:
+                self.sticky_yields += 1
+            tied = [s for s in scored if s.eta_s - best_eta <= 1e-6]
+            if len(tied) == 1:
+                pick = tied[0]
+            else:
+                # Same fairness rule as least_load: exact ties rotate
+                # instead of always favouring the first (local) row.
+                pick = tied[self._round_robin_idx % len(tied)]
+                self._round_robin_idx += 1
         self.eta_decisions += 1
         self.last_eta_decision = {
             "backend_id": pick.backend.id,
@@ -969,6 +993,7 @@ class RouterPool:
             "eta_s": round(pick.eta_s, 3),
             "parts": {k: round(v, 3) for k, v in pick.parts.items() if v},
             "speed_source": pick.speed_source,
+            "sticky": sticky_id,
             "candidates": {s.backend.id: round(s.eta_s, 3) for s in scored},
         }
         return pick.backend

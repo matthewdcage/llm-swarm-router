@@ -159,6 +159,14 @@ class StatusMixin:
             # Item 2: advertised for peer_config_warnings drift only;
             # follow_gateway does NOT adopt it (scoring is per-gateway).
             "routing_scoring": self.config.routing.scoring,
+            # Items 2-3 (additive): how the ETA scorer has been deciding.
+            # The last decision's breakdown is on /netllm/v1/model-state,
+            # not here — this payload is also the heartbeat.
+            "scoring_stats": {
+                "eta_decisions": self.pool.eta_decisions,
+                "sticky_hits": self.pool.sticky_hits,
+                "sticky_yields": self.pool.sticky_yields,
+            },
             "routed_requests": dict(self.pool.routed_counts),
             "capacity_rejections": dict(self.pool.capacity_rejections),
             "source_requests": dict(self._source_counts),
@@ -281,6 +289,7 @@ class StatusMixin:
             "rows": rows,
             "rtt_ms": {bid: round(ms, 1) for bid, ms in store.rtt_ms.items()},
             "machines": machines,
+            "last_eta_decision": self.pool.last_eta_decision,
         }
 
     def peer_config_warnings(self) -> list[str]:

@@ -26,9 +26,11 @@ from netllm_core.models import (
     DEFAULT_SOURCE_ID,
     HOPS_HEADER,
     LOCAL_ONLY_HEADER,
+    SESSION_HEADER,
     SOURCE_HEADER,
     Backend,
 )
+from netllm_core.session_affinity import SESSION_KEY_MAX_LEN
 from netllm_core.source_identity import resolve_source
 from netllm_discovery.engine_state import AUTHORITATIVE_PROVIDERS, poll_engine_state
 from netllm_discovery.local import (
@@ -316,6 +318,11 @@ class BackendsMixin:
             resolved = resolve_source(headers=hdrs, sources=self.config.routing.sources)
             if resolved.id != DEFAULT_SOURCE_ID:
                 out[SOURCE_HEADER] = resolved.id
+            session = hdrs.get(SESSION_HEADER, "")
+            if session:
+                # Item 3: same conversation key on the terminating peer, so
+                # it sticks to the same local engine (older peers ignore it).
+                out[SESSION_HEADER] = session[:SESSION_KEY_MAX_LEN]
             return out
         return None
 

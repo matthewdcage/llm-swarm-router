@@ -49,6 +49,8 @@ Key modules: `config.py`, `routing_policy.py`, `pool.py`, `model_resolution.py`,
 
 - **`scoring.py` (state-aware routing item 2)**: pure ETA = rtt + queue (ahead/parallel × own service) + cold + prefill + decode + preset remote bias (+30 s pool substitute). Speed ladder passive(≥5) > engine > bench > stale bench > passive(<5) > median of candidates > priors; unknowns cancel → load-aware. `filter_fit` drops context misfits / explicit `installed=False` but **never everyone**. `RouterPool.select_backend(scoring=, estimate=)`: `scoring` defaults to `pool.scoring` (`routing.scoring`, **default `"legacy"` = byte-for-byte old behaviour**). Under `"eta"`, caps/allowlists/mesh coordinator filter first; `ETA_STRATEGIES` pick `min(eta)` (ties rotate on `_round_robin_idx`); round_robin/failover/batch_shard only lose misfits; pooled local_spillover tier logic is replaced by one scored literal+substitute list. `pool.last_eta_decision` records the parts
 
+- **`session_affinity.py` (item 3)**: `session_affinity(payload, headers, model)` → `(key, cached_prefix_tokens)`; `x-netllm-session` header > `metadata.user_id`/`user` + first user message > `sha256(model‖system‖first user msg[:4 KiB])`. Cached prefix = every message before the newest (0 on a first turn). In `_eta_pick`, the sticky node is the HRW owner among **post-filter** candidates, gets the prefix discount, and is kept while `eta ≤ best × 1.5 + 2 s` (`sticky_hits`/`sticky_yields` on the pool). round_robin/failover/batch_shard ignore the key
+
 ## Extension contract
 
 - **Owns:** `CLOUD_PROVIDERS` (`cloud_providers.py`), `LOCAL_PROVIDERS`

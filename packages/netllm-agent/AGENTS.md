@@ -63,6 +63,8 @@ writer), `admin.py`, `metrics.py`, `shard.py`, `request_plan.py`, `candidates.py
 
 - **ETA scoring (item 2)**: `RequestPlan.estimate` (`estimate_request`, ≈4 chars/token) and `ResolvedRouting.scoring` (`routing.scoring`, per-request `x-netllm-scoring: eta|legacy`) flow `_walk_schedule` → `_select_backend_for_request` → every `pool.select_backend` call. Under eta, `local_first` retries keep scoring (load-aware set). Heartbeat advertises `routing_scoring` for `peer_config_warnings` drift only — `follow_gateway` never adopts it. Dashboard select in `routing.js`; macOS picker is a dated control-parity ledger row
 
+- **Session stickiness (item 3)**: `build_request_plan` derives the key **only when `routing.scoring == "eta"`** on chat-capable surfaces (never embeddings), stores it on `plan.estimate`, and adds it to `plan.headers` so `_peer_forward_headers` forwards `x-netllm-session` (≤128 chars) on agent hops. Legacy requests forward exactly the old header set (`test_peer_hop_sets_local_only_default_header`). `status_payload.scoring_stats` = counters only (it is also the heartbeat)
+
 ## Extension contract
 
 - **Owns:** the API **surfaces** — `Surface` and `SURFACE_SPECS`

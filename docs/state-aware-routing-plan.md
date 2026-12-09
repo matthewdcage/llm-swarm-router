@@ -1,7 +1,27 @@
 # State-aware routing plan
 
-Status: **proposed, awaiting approval** (2026-12-09). Branch:
-`claude/state-aware-routing-f8de66`.
+Status: **approved 2026-12-09; phases 1a, 1b, 2 and 3 implemented** on
+branch `claude/state-aware-routing-f8de66` (`routing.scoring` ships
+opt-in, default `"legacy"`). Items 4–7 remain plan-only. Deviations from
+the text below, decided while implementing:
+
+- *Peer "0 installed" exclusion* (item 2): rows exist only for models that
+  were probed loaded or served, so a missing row is not evidence of
+  absence. Only an explicit `installed: false` on every row excludes a
+  candidate; catalog membership still decides candidacy.
+- *Size-scaled speed* (ladder step 5) needs parameter counts — deferred to
+  item 4's identity work; the ladder goes stale bench → few-sample passive
+  → median of candidates → priors.
+- *Session key derivation* (item 3) and forwarding run only when the
+  request is scored with `eta`; legacy requests derive nothing and forward
+  exactly the headers they did before (a caller's own `x-netllm-session`
+  still passes through).
+- *Heartbeat*: `status_payload` carries `scoring_stats` counters only; the
+  last decision's breakdown is on `GET /netllm/v1/model-state`
+  (`last_eta_decision`) because the status payload is also the heartbeat.
+- *Two-agent e2e* scenario from the test plan is not yet written; the
+  behaviour is covered at pool and service level
+  (`tests/test_scoring.py`, `tests/test_session_affinity.py`).
 
 ## Why
 

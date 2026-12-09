@@ -56,6 +56,22 @@ Cloud/locality has two deliberate exceptions:
 Within a layer, `local_only` is checked before `allow_cloud`: a source or
 scenario rule that sets both is local-only.
 
+### Scoring: `routing.scoring` (state-aware routing)
+
+`routing.scoring` decides *how* the resolved strategy picks among the
+candidates that survive every filter above. `"legacy"` (default this
+minor) keeps the per-strategy rules. `"eta"` picks the candidate with the
+earliest estimated finish time — queue, prefill/decode speed (measured,
+engine-reported or benchmarked with `netllm bench`), cold load, peer RTT
+— and turns strategy names into presets: `local_spillover` adds a 1.5 s
+bias against remote rows, `local_first` 60 s; `round_robin`, `failover`
+and `batch_shard` keep their ordering and only drop context misfits.
+`spillover_max_local_in_flight` is inert under `"eta"`. Under `"eta"`,
+conversation turns stick to one node for prompt-cache reuse (key: the
+`x-netllm-session` header, else derived from the conversation's opening)
+unless that node is much slower or full. Per request, `x-netllm-scoring:
+eta|legacy` overrides the config. Design: [state-aware-routing-plan.md](state-aware-routing-plan.md).
+
 ---
 
 ## 2. Model resolution

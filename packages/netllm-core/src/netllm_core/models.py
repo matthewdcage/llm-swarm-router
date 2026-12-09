@@ -98,6 +98,9 @@ STRATEGY_HEADER = "x-netllm-strategy"
 BACKEND_PIN_HEADER = "x-netllm-backend"
 # Per-request scoring override (state-aware routing item 2): "eta" | "legacy".
 SCORING_HEADER = "x-netllm-scoring"
+# Conversation key for prompt-cache stickiness (item 3). Optional from
+# callers; a gateway always forwards the resolved key on an agent hop.
+SESSION_HEADER = "x-netllm-session"
 # Hop counter set on agent→agent forwards. Backstop loop guard in case a
 # peer ignores or strips the local-only header.
 HOPS_HEADER = "x-netllm-hops"
