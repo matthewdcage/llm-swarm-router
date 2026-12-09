@@ -55,6 +55,27 @@ def status_from_response(resp: httpx.Response) -> dict[str, Any]:
     }
 
 
+def is_connect_failure(exc: BaseException | None) -> bool:
+    """True when the upstream could not be *reached* (refused, DNS, connect
+    timeout) — not when it answered with an error or was slow to generate.
+
+    Walks ``__cause__``/``__context__`` because the SDK wrappers re-raise
+    transport errors as their own normalized type ``from`` the original.
+    """
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return True
+        name = type(exc).__name__
+        # openai/anthropic SDKs: APIConnectionError (but not its
+        # APITimeoutError subclass, which is a slow read, not a dead host).
+        if name == "APIConnectionError":
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def status_from_exception(
     exc: BaseException, timeout_s: float = DEFAULT_TIMEOUT
 ) -> dict[str, Any]:

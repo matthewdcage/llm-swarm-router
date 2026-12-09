@@ -9,9 +9,11 @@ agent may touch ``pool.mark_success``/``mark_failure``, ``REQUESTS_TOTAL`` or
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import TYPE_CHECKING, Any
 
+from netllm_core.health import is_connect_failure
 from netllm_core.pool import is_capacity_error
 
 from netllm_agent.metrics import (
@@ -28,6 +30,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from netllm_agent.shard import ShardContext
 
     from . import AgentService
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["AccountingMixin", "AttemptRecorder", "_token_count"]
 
@@ -171,6 +175,13 @@ class AttemptRecorder:
         """Full success accounting for one completed attempt."""
         service = self._service
         service.pool.mark_success(backend, latency_s * 1000)
+        self._observe_model_state(
+            backend=backend,
+            model=model,
+            latency_s=latency_s,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
         REQUESTS_TOTAL.labels(backend=backend.base_url, model=model, status="ok").inc()
         REQUEST_LATENCY.labels(backend=backend.base_url).observe(latency_s)
         if prompt_tokens or completion_tokens:
@@ -207,6 +218,43 @@ class AttemptRecorder:
         )
         service._request_count += 1
         service._mark_shard_success(shard)
+
+    def _observe_model_state(
+        self,
+        *,
+        backend: Backend,
+        model: str,
+        latency_s: float,
+        prompt_tokens: int,
+        completion_tokens: int,
+    ) -> None:
+        """Passive speed measurement for state-aware routing (item 1).
+
+        Keyed by the *served* id on that backend (what the engine and a
+        peer's heartbeat call it), not the caller's requested name. Never
+        allowed to break accounting: a resolver surprise is logged and
+        dropped.
+        """
+        pool = self._service.pool
+        try:
+            exact = self._plan.exact_model_only if self._plan is not None else False
+            served = pool.resolver.upstream_model(
+                model, backend, exact_model_only=exact
+            )
+            pool.model_state.observe(
+                backend.id,
+                served or model,
+                latency_s=latency_s,
+                ttft_s=self._ttft_s,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                engine="" if backend.id.startswith("peer:") else backend.provider,
+                # How contended this request was: its speed is only a
+                # single-stream sample when it (mostly) ran alone.
+                concurrency=pool.mean_concurrency(backend.id, latency_s),
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("model state observe failed for %s: %s", backend.id, exc)
 
     def success_from_result(
         self,
@@ -246,6 +294,7 @@ class AttemptRecorder:
             backend,
             capacity=is_capacity_error(status_code, str(exc)),
             status_code=status_code,
+            connect_error=is_connect_failure(exc),
         )
         REQUESTS_TOTAL.labels(
             backend=backend.base_url, model=model, status="error"

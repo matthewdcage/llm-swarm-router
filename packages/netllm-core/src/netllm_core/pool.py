@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import time
-from dataclasses import dataclass
+from collections import OrderedDict, deque
+from dataclasses import dataclass, replace
+from typing import Any
 
 from netllm_core.capabilities import model_capability
 from netllm_core.health import (
@@ -23,6 +26,7 @@ from netllm_core.mesh_capacity import (
     select_mesh_spillover,
 )
 from netllm_core.model_resolution import ModelResolver
+from netllm_core.model_state import ModelStateStore
 from netllm_core.models import (
     AgentRole,
     Backend,
@@ -30,8 +34,25 @@ from netllm_core.models import (
     ModelPool,
     RoutingStrategy,
 )
+from netllm_core.scoring import (
+    ETA_STRATEGIES,
+    STICKY_RATIO,
+    STICKY_SLACK_S,
+    RequestEstimate,
+    ScoreCandidate,
+    filter_fit,
+    score_candidates,
+    sticky_eligible,
+)
 
 logger = logging.getLogger(__name__)
+
+# Background health refresh skips cloud rows idle longer than this.
+CLOUD_IDLE_PROBE_S = 900.0
+# Session keys remembered for cache-warm affinity (LRU).
+SESSION_SERVED_MAX = 4096
+# acquire/release checkpoints kept per backend for mean_concurrency.
+CONCURRENCY_HISTORY = 512
 
 # Defaults; per-pool values come from [routing] config.
 HEALTH_TTL_S = 30.0
@@ -123,6 +144,47 @@ class RouterPool:
         self._capability_fallbacks = 0
         # Sticky (group_name, backend_id) -> served upstream id for pool overflow.
         self._pool_host_bindings: dict[tuple[str, str], str] = {}
+        # Per-(backend, model) engine state — the state-aware routing
+        # primitive (docs/state-aware-routing-plan.md item 1). Pruned with
+        # the rows it describes.
+        self.model_state = ModelStateStore()
+        # time.monotonic() of the last acquire: "is this node idle?" for the
+        # automatic baseline benchmark (item 1b). 0 = never.
+        self.last_activity = 0.0
+        # State-aware routing item 2: "legacy" | "eta" (routing.scoring),
+        # overridable per call. last_eta_decision is the most recent ETA
+        # pick with its components — for status/debugging only.
+        self.scoring = "legacy"
+        self.eta_decisions = 0
+        self.last_eta_decision: dict[str, Any] | None = None
+        # Item 3: ETA picks that kept a conversation's sticky node vs. ones
+        # that yielded because it was much slower (full nodes are filtered
+        # out by the caps before scoring and never count as either).
+        self.sticky_hits = 0
+        # Backends benched at once because nothing was listening.
+        self.connect_cooldowns: dict[str, int] = {}
+        # Set by the agent once its background state loop runs: a stale
+        # (but present) health entry is served as-is and refreshed by the
+        # loop (refresh_stale_health), so selection never blocks on a
+        # probe. Rows with no entry at all are still probed on first use.
+        self.serve_stale_health = False
+        # monotonic time each backend last took a request (acquire).
+        self._last_used: dict[str, float] = {}
+        # In-flight integral per backend id: checkpoints (t, ∫in_flight dt,
+        # in_flight after t) at every acquire/release, so the mean
+        # concurrency over any recent request lifetime is exact (in_flight
+        # is constant between checkpoints). Feeds the passive samples'
+        # contention level (model_state.observe concurrency=).
+        self._conc: dict[str, deque[tuple[float, float, int]]] = {}
+        # Session key -> backend this router last routed it to (LRU). Where
+        # the conversation's prefix cache actually is; selection may run in
+        # a worker thread, hence the lock.
+        self._session_served: OrderedDict[str, str] = OrderedDict()
+        self._session_lock = threading.Lock()
+        self.sticky_yields = 0
+
+    def _prune_model_state(self) -> None:
+        self.model_state.prune({b.id for b in self._backends})
 
     def clear_pool_host_bindings(self) -> None:
         """Drop sticky pool→host model picks (after pool config edits)."""
@@ -232,6 +294,7 @@ class RouterPool:
             or bool(b.cloud_provider)
             or b.base_url in keep_urls
         ]
+        self._prune_model_state()
 
     def prune_cloud_provider_rows(self, keep_ids: set[str]) -> None:
         """Drop materialized [cloud.providers.*] rows no longer configured.
@@ -246,6 +309,7 @@ class RouterPool:
         self._backends = [
             b for b in self._backends if not b.cloud_provider or b.id in keep_ids
         ]
+        self._prune_model_state()
 
     def prune_peer_rows(self, keep_urls: set[str]) -> None:
         """Drop peer-agent rows no longer present in the swarm registry.
@@ -264,6 +328,7 @@ class RouterPool:
         self._backends = [b for b in self._backends if b.base_url not in gone]
         for url in gone:
             self._own_peer_hops.pop(url, None)
+        self._prune_model_state()
 
     def backend_by_id(self, ref: str) -> Backend | None:
         """Resolve a pin reference: backend id, peer agent id, or base URL."""
@@ -285,6 +350,9 @@ class RouterPool:
     def acquire(self, backend: Backend) -> None:
         """Count a request as in flight on this backend."""
         backend.in_flight += 1
+        self.last_activity = time.monotonic()
+        self._last_used[backend.id] = self.last_activity
+        self._conc_tick(backend.id, backend.in_flight, self.last_activity)
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = hops.get(backend.base_url, 0) + 1
@@ -292,9 +360,47 @@ class RouterPool:
     def release(self, backend: Backend) -> None:
         """Mark a request complete on this backend."""
         backend.in_flight = max(0, backend.in_flight - 1)
+        self._conc_tick(backend.id, backend.in_flight, time.monotonic())
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = max(0, hops.get(backend.base_url, 0) - 1)
+
+    def _conc_tick(self, backend_id: str, in_flight: int, now: float) -> None:
+        hist = self._conc.get(backend_id)
+        if hist is None:
+            hist = self._conc[backend_id] = deque(maxlen=CONCURRENCY_HISTORY)
+            hist.append((now, 0.0, in_flight))
+            return
+        t, integral, n = hist[-1]
+        hist.append((now, integral + n * max(0.0, now - t), in_flight))
+
+    def mean_concurrency(self, backend_id: str, duration_s: float) -> float:
+        """Mean in-flight count on a backend over the last ``duration_s``
+        (the request that just finished included). 1.0 when unknown."""
+        hist = self._conc.get(backend_id)
+        now = time.monotonic()
+        if not hist or duration_s <= 0:
+            return 1.0
+        since = now - duration_s
+
+        def integral_at(at: float) -> float | None:
+            prev = None
+            for t, integral, n in hist:
+                if t > at:
+                    break
+                prev = (t, integral, n)
+            if prev is None:
+                return None
+            t, integral, n = prev
+            return integral + n * (at - t)
+
+        start = integral_at(since)
+        end = integral_at(now)
+        if start is None or end is None:
+            # Older than the kept history: the current level is the best
+            # guess left (never below 1 — the request itself was running).
+            return float(max(1, hist[-1][2]))
+        return max(1.0, (end - start) / duration_s)
 
     def mark_failure(
         self,
@@ -302,6 +408,7 @@ class RouterPool:
         *,
         capacity: bool = False,
         status_code: int | None = None,
+        connect_error: bool = False,
     ) -> None:
         if capacity:
             # Backend is healthy but full (busy reload, rate limit,
@@ -319,7 +426,18 @@ class RouterPool:
         key = backend.cache_key()
         entry = self._health_cache.setdefault(key, _HealthEntry())
         entry.failures += 1
-        if entry.failures >= self.max_failures:
+        # Nothing listening: cool down now instead of after max_failures
+        # tries. A dead engine shows 0 in flight, so load-aware selection
+        # would otherwise keep picking it (live: 43 "Connection error"
+        # attempts in 24 min with max_backend_failures = 20). The offline
+        # re-probe (offline_retry_s) is the cooldown's exit. Peer rows keep
+        # the N-failure rule: they have alternate paths and heartbeats.
+        immediate = connect_error and not backend.id.startswith("peer:")
+        if immediate:
+            self.connect_cooldowns[backend.id] = (
+                self.connect_cooldowns.get(backend.id, 0) + 1
+            )
+        if immediate or entry.failures >= self.max_failures:
             entry.online = False
             # Stamp the trip time so the offline re-probe window
             # (offline_retry_s) counts from now, not the last probe.
@@ -356,9 +474,57 @@ class RouterPool:
             if not b.enabled:
                 continue
             cached = self._health_cache.get(b.cache_key())
-            if cached is None or now - cached.last_check >= self._freshness_s(cached):
+            if cached is None:
+                return True
+            if self.serve_stale_health:
+                continue
+            if now - cached.last_check >= self._freshness_s(cached):
                 return True
         return False
+
+    def refresh_stale_health(self) -> int:
+        """Probe every enabled row whose entry is missing or stale.
+
+        Blocking (sync probes): the agent runs it in a worker thread from
+        its background loop. Returns the number of rows probed. Cloud rows
+        are skipped unless they took a request in the last
+        CLOUD_IDLE_PROBE_S: an idle mesh must not poll every provider's
+        /models every health_ttl_s (~17k calls a day for six providers).
+        An idle cloud row keeps its last status (and stays a candidate);
+        once used, the next pass refreshes it.
+        """
+        now = time.monotonic()
+        probed = 0
+        for b in list(self._backends):
+            if not b.enabled:
+                continue
+            if b.cloud_provider and (
+                now - self._last_used.get(b.id, float("-inf")) > CLOUD_IDLE_PROBE_S
+            ):
+                continue
+            cached = self._health_cache.get(b.cache_key())
+            if cached is None or now - cached.last_check >= self._freshness_s(cached):
+                probed += 1
+                try:
+                    self.is_healthy(b, force_refresh=True)
+                except Exception as exc:
+                    # One bad row (key resolution, a probe bug) must not
+                    # abort the pass: under serve_stale_health every row
+                    # after it would keep its cached status forever, a dead
+                    # engine included. Treat the failure as offline.
+                    logger.warning("health refresh failed for %s: %s", b.id, exc)
+                    self._record_probe_error(b, exc)
+        return probed
+
+    def _record_probe_error(self, backend: Backend, exc: Exception) -> None:
+        now, now_epoch = time.monotonic(), time.time()
+        self._health_cache[backend.cache_key()] = _HealthEntry(
+            last_check=now, online=False, failures=0, last_check_epoch_s=now_epoch
+        )
+        backend.health.status = "error"
+        backend.health.detail = f"health refresh failed: {exc}"[:200]
+        backend.health.last_check = now
+        backend.health.last_check_epoch_s = now_epoch
 
     def _freshness_s(self, entry: _HealthEntry) -> float:
         """Offline entries re-probe sooner than the healthy TTL so a
@@ -374,12 +540,20 @@ class RouterPool:
         if (
             not force_refresh
             and cached is not None
-            and now - cached.last_check < self._freshness_s(cached)
+            and (
+                self.serve_stale_health
+                or now - cached.last_check < self._freshness_s(cached)
+            )
         ):
             return cached.online
         probe_key = backend.resolve_api_key() or None
         if backend.id.startswith("peer:"):
+            t0 = time.monotonic()
             status = probe_agent_health_sync(backend.base_url)
+            if is_online(status):
+                self.model_state.observe_rtt(
+                    backend.id, (time.monotonic() - t0) * 1000.0
+                )
         elif backend.api_format == "anthropic":
             # Prefer a model this backend is known to serve, so the Messages
             # fallback (only reached when the provider has no /v1/models) does
@@ -651,9 +825,14 @@ class RouterPool:
         cloud_provider_allowlist: frozenset[str] | None = None,
         extra_candidates: list[Backend] | None = None,
         required_capability: str | None = None,
+        scoring: str | None = None,
+        estimate: RequestEstimate | None = None,
     ) -> Backend | None:
+        use_eta = (scoring or self.scoring) == "eta"
+        substitute_ids: set[str] = set()
         if (
-            not local_only
+            not use_eta
+            and not local_only
             and not exact_model_only
             and strategy == "local_spillover"
             and self.resolver.request_in_enabled_group(model)
@@ -682,11 +861,27 @@ class RouterPool:
             # and inject wrong pool substitutions (e.g. nemotron/bge answering
             # for gemma) that then won local_spillover over peers serving the
             # requested model.
-            mesh_candidates = self.backends_for_model(
-                model,
-                exact_model_only=exact_model_only,
-                extra_candidates=extra_candidates,
-            )
+            mesh_candidates: list[Backend] = []
+            if (
+                use_eta
+                and not exact_model_only
+                and self.resolver.request_in_enabled_group(model)
+            ):
+                # ETA replaces the pooled local_spillover tier logic: literal
+                # hosts and pool substitutes compete in one scored list, the
+                # substitutes carrying SUBSTITUTE_PENALTY_S.
+                literal, overflow = self._collect_literal_and_overflow(
+                    model, extra_candidates=extra_candidates
+                )
+                if literal:
+                    mesh_candidates = literal + overflow
+                    substitute_ids = {b.id for b in overflow}
+            if not mesh_candidates:
+                mesh_candidates = self.backends_for_model(
+                    model,
+                    exact_model_only=exact_model_only,
+                    extra_candidates=extra_candidates,
+                )
             local = [b for b in mesh_candidates if b.local]
             remote = [b for b in mesh_candidates if not b.local]
             all_candidates = local + remote
@@ -766,6 +961,23 @@ class RouterPool:
             if remotes:
                 all_candidates = remotes
 
+        if use_eta:
+            inputs = filter_fit(
+                self._score_inputs(
+                    model,
+                    all_candidates,
+                    exact_model_only=exact_model_only,
+                    substitute_ids=substitute_ids,
+                ),
+                estimate or RequestEstimate(),
+            )
+            if strategy in ETA_STRATEGIES:
+                return self._eta_pick(inputs, estimate or RequestEstimate(), strategy)
+            # round_robin / failover / batch_shard keep their ordering
+            # contract; they only lose context misfits.
+            keep = {c.backend.id for c in inputs}
+            all_candidates = [b for b in all_candidates if b.id in keep]
+
         if strategy == "auto":
             # Shard-context requests are mapped to batch_shard by the
             # agent before reaching the pool; everything else balances
@@ -834,6 +1046,122 @@ class RouterPool:
             return all_candidates[idx]
 
         return all_candidates[0]
+
+    def _score_inputs(
+        self,
+        model: str,
+        candidates: list[Backend],
+        *,
+        exact_model_only: bool,
+        substitute_ids: set[str],
+    ) -> list[ScoreCandidate]:
+        """Join each candidate with its model_state rows and peer RTT."""
+        store = self.model_state
+        out: list[ScoreCandidate] = []
+        for b in candidates:
+            try:
+                served = self.resolver.upstream_model(
+                    model, b, exact_model_only=exact_model_only
+                )
+            except Exception:
+                served = model
+            rows = [
+                st
+                for name in dict.fromkeys((served or model, model))
+                if (st := store.get(b.id, name)) is not None
+            ]
+            out.append(
+                ScoreCandidate(
+                    backend=b,
+                    states=rows,
+                    rtt_ms=store.rtt_ms.get(b.id, 0.0),
+                    substitute=b.id in substitute_ids,
+                )
+            )
+        return out
+
+    def _eta_pick(
+        self,
+        inputs: list[ScoreCandidate],
+        estimate: RequestEstimate,
+        strategy: str,
+        *,
+        sticky_id: str | None = None,
+    ) -> Backend | None:
+        key = estimate.session_key
+        served_by = self._session_served_by(key) if key else None
+        cache_warm = False
+        if sticky_id is None and key and len(inputs) > 1:
+            # The node that last served this key holds its prefix cache, so
+            # it is the sticky node; a key never served here falls back to
+            # rendezvous placement over the candidates that survived the
+            # hard filters (membership changes only remap the keys whose
+            # top-scoring node came or went).
+            served = next((c for c in inputs if c.backend.id == served_by), None)
+            owner = served or max(inputs, key=lambda c: _hrw_score(key, c.backend.id))
+            if sticky_eligible(owner, inputs):
+                sticky_id = owner.backend.id
+                cache_warm = owner is served
+            else:
+                # Over its load bound, offline or cold: no affinity this
+                # turn (plain ETA decides). Affinity resumes once the node
+                # has headroom.
+                self.sticky_yields += 1
+        elif sticky_id is not None:
+            cache_warm = sticky_id == served_by
+        if not cache_warm and estimate.cached_prefix_tokens:
+            # A derived key (model + system + first message) can collide
+            # across unrelated conversations with the same boilerplate
+            # opening, so the cached-prefix discount applies only where this
+            # router actually sent that key before.
+            estimate = replace(estimate, cached_prefix_tokens=0)
+        scored = score_candidates(
+            inputs, estimate, strategy=strategy, sticky_id=sticky_id
+        )
+        if not scored:
+            return None
+        best_eta = min(s.eta_s for s in scored)
+        sticky = next((s for s in scored if s.backend.id == sticky_id), None)
+        if sticky is not None and sticky.eta_s <= (
+            best_eta * STICKY_RATIO + STICKY_SLACK_S
+        ):
+            pick = sticky
+            self.sticky_hits += 1
+        else:
+            if sticky is not None:
+                self.sticky_yields += 1
+            tied = [s for s in scored if s.eta_s - best_eta <= 1e-6]
+            if len(tied) == 1:
+                pick = tied[0]
+            else:
+                # Same fairness rule as least_load: exact ties rotate
+                # instead of always favouring the first (local) row.
+                pick = tied[self._round_robin_idx % len(tied)]
+                self._round_robin_idx += 1
+        if key:
+            self._note_session_served(key, pick.backend.id)
+        self.eta_decisions += 1
+        self.last_eta_decision = {
+            "backend_id": pick.backend.id,
+            "strategy": strategy,
+            "eta_s": round(pick.eta_s, 3),
+            "parts": {k: round(v, 3) for k, v in pick.parts.items() if v},
+            "speed_source": pick.speed_source,
+            "sticky": sticky_id,
+            "candidates": {s.backend.id: round(s.eta_s, 3) for s in scored},
+        }
+        return pick.backend
+
+    def _session_served_by(self, key: str) -> str | None:
+        with self._session_lock:
+            return self._session_served.get(key)
+
+    def _note_session_served(self, key: str, backend_id: str) -> None:
+        with self._session_lock:
+            self._session_served[key] = backend_id
+            self._session_served.move_to_end(key)
+            while len(self._session_served) > SESSION_SERVED_MAX:
+                self._session_served.popitem(last=False)
 
     @property
     def mesh_coordinator_enabled(self) -> bool:

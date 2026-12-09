@@ -50,6 +50,7 @@ failure, and on the client disconnecting (``GeneratorExit``) alike.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -73,6 +74,15 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     # reads this node: `surfaces.base` is the one allowed import.
     from .accounting import AttemptRecorder
     from .surfaces.base import Invocation, SurfaceAdapter
+
+# The backend the attempt walk handed out last for this request. Both entry
+# points (non-streaming loop, open_stream) run in the route handler's own
+# context, so the route reads it after the call returns or after the first
+# streamed chunk and sends x-netllm-served-by / x-netllm-node (live finding:
+# clients could not tell which machine served them).
+SERVED_BY: contextvars.ContextVar[Backend | None] = contextvars.ContextVar(
+    "netllm_served_by", default=None
+)
 
 logger = logging.getLogger(__name__)
 
@@ -168,15 +178,19 @@ async def _walk_schedule(
             cloud_provider_allowlist=routing.cloud_provider_allowlist,
             extra_candidates=list(schedule.extra_candidates),
             required_capability=plan.required_capability,
+            scoring=routing.scoring,
+            estimate=plan.estimate,
         )
         if backend is None:
             break
+        SERVED_BY.set(backend)
         yield attempt, backend
 
     for backend in schedule.fallback_backends():
         if attempt >= schedule.max_attempts:
             break
         attempt += 1
+        SERVED_BY.set(backend)
         yield attempt, backend
 
 

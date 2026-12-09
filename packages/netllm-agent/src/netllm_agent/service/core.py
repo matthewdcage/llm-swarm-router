@@ -13,6 +13,8 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
+from netllm_core.machine_profile import MachineProfile
+from netllm_core.model_profile import ProfileStore
 from netllm_core.models import NetllmConfig
 from netllm_core.pool import RouterPool
 from netllm_discovery.swarm import SwarmRegistry
@@ -78,6 +80,7 @@ class AgentServiceCore:
             agent_role=config.agent.role,
             agent_max_concurrency=config.agent.max_concurrency,
         )
+        self.pool.scoring = config.routing.scoring
         self.swarm = SwarmRegistry(config)
         self._mdns_advertiser = None
         self._mdns_browser = None
@@ -112,6 +115,10 @@ class AgentServiceCore:
         self._local_scan_cache: list[Backend] | None = None
         self._local_scan_at = 0.0
         self._local_scan_ttl_s = 10.0
+        # True once start_background() runs the state loop: requests then
+        # serve cached scans/health/peer routes instead of refreshing them
+        # inline (stale-while-revalidate).
+        self._background_state = False
         # Dedupe concurrent scans at TTL expiry (cache stampede guard).
         self._local_scan_lock = asyncio.Lock()
         # Reused upstream clients per (base_url, api_key, forward headers):
@@ -119,6 +126,13 @@ class AgentServiceCore:
         # wasted a TCP+TLS setup on every request.
         self._upstream_cache: dict[tuple, OpenAIUpstream] = {}
         self.telemetry = TelemetryService()
+        # State-aware routing item 1b (service/profiles.py): this machine's
+        # benchmark profiles (state dir, lazy-loaded) and hardware profile.
+        self.profiles = ProfileStore()
+        self._machine_profile: MachineProfile | None = None
+        self._machine_ac_checked = 0.0
+        self._bench_lock = asyncio.Lock()
+        self._auto_bench_failed: dict[tuple[str, str], float] = {}
 
     def apply_config(self, merged: NetllmConfig) -> None:
         """Hot-apply a config change to the live router (no restart).
@@ -134,6 +148,7 @@ class AgentServiceCore:
             1, routing.spillover_max_local_in_flight
         )
         self.pool.model_aliases = routing.model_aliases
+        self.pool.scoring = routing.scoring
         self.pool.model_pools = routing.model_pools
         self.pool.clear_pool_host_bindings()
         self.pool.health_ttl_s = routing.health_ttl_s

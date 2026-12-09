@@ -18,6 +18,7 @@ Layout (plan §1), one module per cluster of the AST dependency graph:
 ``surfaces/``         one module per wire surface: adapter + entry points
 ``status``            read-only status and catalog surfaces
 ``swarm_tasks``       mDNS, heartbeat, re-discovery, background lifecycle
+``profiles``          machine/model profiles, baseline benchmark, auto-bench
 ===================== ====================================================
 
 ``AgentService`` is the composition of one mixin per module. Composition
@@ -44,6 +45,7 @@ from .backends import BackendsMixin
 from .cloud import LEGACY_CLOUD_BACKEND_IDS, CloudMixin
 from .core import AgentCapacityExceeded, AgentServiceCore, SourceCapacityExceeded
 from .policy import PolicyMixin
+from .profiles import ProfilesMixin
 from .selection import SelectionMixin
 from .status import StatusMixin
 from .surfaces.base import SurfaceHelpersMixin
@@ -73,6 +75,7 @@ class AgentService(
     BackendsMixin,
     CloudMixin,
     StatusMixin,
+    ProfilesMixin,
     SwarmTasksMixin,
     AccountingMixin,
     AgentServiceCore,

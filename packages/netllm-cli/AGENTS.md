@@ -26,6 +26,8 @@ group: `_common`, `init_install`, `join_swarm`, `observe`, `serve_lifecycle`, `d
 - **`oauth_pkce.py`** is intentionally CLI-only, not netllm-core: it needs `webbrowser`, `http.server`, and a real network round-trip to openrouter.ai, none of which belong in the shared routing package. The local callback server (`start_local_callback_server`/`wait_for_callback`) is a one-shot `http.server.HTTPServer.handle_request()` on a daemon thread — tests exercise it with a real loopback HTTP request rather than mocking the socket layer
 - **`netllm connect <id>`**: prints per-harness wiring (env exports, Codex TOML snippet); `--json`, `--print-env`, optional `--toggle` to register/enable `routing.sources` — never edits editor configs or shell profiles
 - **`netllm drain [on|off]`**: hits the *running* agent's `POST /netllm/v1/admin/drain` (httpx, like `status`/`test` — not a config edit, no `save_config`). Runtime-only on the agent side; the CLI has nothing to persist
+- **`netllm bench [--model M | --all] [--allow-load]`**: `POST /netllm/v1/admin/bench` on the running agent (no timeout — a 35B model takes ~30 s); exit 1 when nothing was benchable or any row errored. **`netllm status --models`** renders `GET /netllm/v1/model-state`
+
 
 ## Extension contract
 

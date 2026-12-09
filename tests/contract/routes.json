@@ -20,6 +20,12 @@
       ]
     },
     {
+      "path": "/netllm/v1/admin/bench",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/netllm/v1/admin/config",
       "methods": [
         "POST"
@@ -111,6 +117,12 @@
     },
     {
       "path": "/netllm/v1/logs",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/netllm/v1/model-state",
       "methods": [
         "GET"
       ]

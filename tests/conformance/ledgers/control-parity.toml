@@ -60,6 +60,17 @@ control, and correctly absent until the field itself is deleted.\
 expires = "phase-10 — the field is scheduled for deletion one release after 0.4.6; this entry dies with it"
 
 [[field]]
+surface = "macos"
+key = "routing.scoring"
+reason = """
+State-aware routing item 2 (docs/state-aware-routing-plan.md) ships the key \
+opt-in with a dashboard select; the Swift Settings picker needs a macOS build \
+lane this branch does not have. Until it lands, macOS users set it in \
+config.toml or the dashboard. Remove this entry with the picker.\
+"""
+expires = "phase-10 — macOS Settings scoring picker, before the default flips to eta"
+
+[[field]]
 surface = "dashboard"
 key = "cloud.providers[].auth"
 reason = """
