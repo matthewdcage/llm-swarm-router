@@ -23,6 +23,22 @@ the text below, decided while implementing:
   behaviour is covered at pool and service level
   (`tests/test_scoring.py`, `tests/test_session_affinity.py`).
 
+## Live-mesh findings folded in (2026-12-09)
+
+Measured on the gateway (agent 0.5.3.0, `least_load`) by the sibling
+sessions; what each now maps to:
+
+| # | Finding | Where it landed |
+|---|---|---|
+| 1 | Dead local engine: 43 "Connection error" attempts in 24 min (`max_backend_failures = 20`); 0 in flight made it look best | **Done**: connect refused / connect timeout benches a non-peer row at once (`mark_failure(connect_error=True)`); ETA only scores rows that survive health |
+| 2 | Heartbeating peer stuck `unknown`, never probed for 20+ min; 6 requests all went to the other Mac | **Done (partial)**: background `warm_peer_health()` every 5 s. Likely root cause still to confirm live: the peer was never a *candidate* for that model name (a pin bypasses candidacy), i.e. a catalog/resolver mismatch — item 4/5 |
+| 3 | oMLX served 6 concurrent requests serially (13.7–27.7 s); Strata batched 6 in 2.9 s | **Partly**: ETA queue wait = ahead ÷ engine parallelism, prior oMLX 1 / vLLM 8 / Strata 4, so eta spreads instead of piling. *Measured* parallelism (from overlapping passive samples) is follow-up work |
+| 4 | Cold load 16.3 s TTFT vs 0.44 s warm | **Done**: `loaded` per row + cold penalty (`load_s`, bench `--allow-load`, prior 20 s) |
+| 5 | No served-by header | **Done**: `x-netllm-served-by` + `x-netllm-node` on streamed and non-streamed replies |
+| 6 | `/v1/messages` drops `reasoning_content` (no thinking blocks) | Out of scope here; Messages bridge follow-up |
+| 7 | `systemctl restart` left :11400 dark 53 s (SIGTERM waits on in-flight) | Item 7: stop accepting, bounded drain, or socket hand-over |
+| — | 41–47k-token turns bounced between Macs, re-reading the prompt each time | **Done** under `scoring = "eta"`: item 3 stickiness, made **load-bounded** (sticky node ≤ ceil(1.25 × fair share), no affinity when cold/offline, queue costed at full prefill) so affinity never folds one machine |
+
 ## Why
 
 A live three-machine mesh (Linux gateway, Mac mini, MacBook Pro) showed the
@@ -434,6 +450,12 @@ on that node.
   already has its own HRW `shard_key`.
 - Telemetry: `sticky_hits` / `sticky_yields` counters in `status_payload`
   (additive).
+- **Load bound (added after review):** the HRW owner keeps affinity only
+  while one more request stays within `ceil(1.25 × fair share)` of the
+  candidates' load (bounded-load consistent hashing), and never when its
+  model is unloaded or the node offline (the cache is gone). Requests
+  queued ahead are costed at a full prefill — they do not share this
+  conversation's cache.
 
 ---
 
