@@ -16,7 +16,7 @@ Overview: [platform-matrix.md](platform-matrix.md)
 
 | Topic | Doc |
 |-------|-----|
-| Latest release | [v0.5.3.0 release notes](release-notes/v0.5.3.0.md) (state-aware routing) · [v0.5.2.0](release-notes/v0.5.2.0.md) · [GitHub Releases](https://github.com/matthewdcage/llm-swarm-router/releases) |
+| Latest release | [v0.5.3.1 release notes](release-notes/v0.5.3.1.md) (macOS Settings fix) · [v0.5.3.0](release-notes/v0.5.3.0.md) (state-aware routing) · [v0.5.2.0](release-notes/v0.5.2.0.md) · [GitHub Releases](https://github.com/matthewdcage/llm-swarm-router/releases) |
 | Prior alpha (Linux/Windows) | [v0.2.2 release notes](release-notes/v0.2.2-alpha.md) |
 | Linux/Windows QA checklist | [solutions/linux-windows-alpha-qa.md](solutions/linux-windows-alpha-qa.md) |
 
