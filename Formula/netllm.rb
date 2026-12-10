@@ -3,8 +3,8 @@ class Netllm < Formula
 
   desc "Mesh router for local LLM backends — swarm agents with OpenAI/Anthropic gateway"
   homepage "https://github.com/matthewdcage/llm-swarm-router"
-  url "https://github.com/matthewdcage/llm-swarm-router/archive/refs/tags/v0.5.3.0.tar.gz"
-  sha256 "e09b25a64704ecdd862516e492a6b2d65dac4ee519ccb451df6d343f41aee954"
+  url "https://github.com/matthewdcage/llm-swarm-router/archive/refs/tags/v0.5.3.1.tar.gz"
+  sha256 "0b15bc9e89ef3ba010d80c44895ce4c32f71888f4a7b3e0b88159d2d510155ce"
   license "MIT"
   head "https://github.com/matthewdcage/llm-swarm-router.git", branch: "main"
 
