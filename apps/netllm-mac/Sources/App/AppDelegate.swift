@@ -11,6 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppControlHandling {
     private var settingsModel: SettingsViewModel?
     private var runtime: PythonRuntime?
 
+    /// Sidebar (ideal 200 pt) plus the detail pane's 640 pt minimum, with room
+    /// for the sidebar's own minimum and the split divider.
+    static let settingsMinSize = NSSize(width: 880, height: 600)
+    static let settingsDefaultSize = NSSize(width: 1040, height: 720)
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         AppLogger.log("applicationDidFinishLaunching started (v\(version))")
@@ -218,10 +223,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppControlHandling {
             }
         }
         let hosting = NSHostingController(rootView: view)
+        // The window owns its size: without this the hosting controller
+        // shrank it below what the sidebar plus the detail pane's 640 pt
+        // minimum need, and every page overflowed past the right edge.
+        hosting.sizingOptions = []
         let window = NSWindow(contentViewController: hosting)
         window.title = AppBranding.settingsTitle
         window.styleMask = [.titled, .closable, .resizable]
-        window.setContentSize(NSSize(width: 780, height: 620))
+        window.contentMinSize = Self.settingsMinSize
+        window.setContentSize(Self.settingsDefaultSize)
         window.center()
         window.makeKeyAndOrderFront(nil)
         settingsWindow = window
