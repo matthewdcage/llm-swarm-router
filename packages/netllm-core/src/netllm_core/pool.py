@@ -195,6 +195,9 @@ class RouterPool:
         # the conversation's prefix cache actually is; selection may run in
         # a worker thread, hence the lock.
         self._session_served: OrderedDict[str, str] = OrderedDict()
+        # key -> (backend_id, engine-counted prefix that backend now holds
+        # for this conversation), from the engine's own usage report.
+        self._session_prefix: OrderedDict[str, tuple[str, int]] = OrderedDict()
         self._session_lock = threading.Lock()
         self.sticky_yields = 0
 
@@ -1165,7 +1168,19 @@ class RouterPool:
                 self.sticky_yields += 1
         elif sticky_id is not None:
             cache_warm = sticky_id == served_by
-        if not cache_warm and estimate.cached_prefix_tokens:
+        measured = (
+            self._measured_session_prefix(key, sticky_id)
+            if cache_warm and key and sticky_id is not None
+            else None
+        )
+        if measured is not None:
+            # The engine told us what it holds for this conversation on this
+            # node (its previous turn's prompt, hidden prompt included):
+            # that replaces the chars/4 guess of the earlier messages.
+            estimate = replace(
+                estimate, cached_prefix_tokens=measured, cached_prefix_measured=True
+            )
+        elif not cache_warm and estimate.cached_prefix_tokens:
             # A derived key (model + system + first message) can collide
             # across unrelated conversations with the same boilerplate
             # opening, so the cached-prefix discount applies only where this
@@ -1211,6 +1226,44 @@ class RouterPool:
     def _session_served_by(self, key: str) -> str | None:
         with self._session_lock:
             return self._session_served.get(key)
+
+    def _measured_session_prefix(self, key: str, backend_id: str) -> int | None:
+        with self._session_lock:
+            entry = self._session_prefix.get(key)
+        if entry is None or entry[0] != backend_id:
+            return None
+        return entry[1]
+
+    def note_session_usage(
+        self, key: str, backend_id: str, prompt_tokens: int, cached_tokens: int
+    ) -> None:
+        """Record what the engine reported for one served turn of a session.
+
+        After a turn the engine holds that turn's whole prompt, so the next
+        turn's cached prefix on this node is this turn's engine
+        ``prompt_tokens``. ``cached_tokens`` checks the claim: when this
+        turn was itself predicted warm and the engine served under half the
+        predicted prefix from cache, it is not keeping this conversation
+        (eviction, a cache too small), and only what it really served is
+        carried forward.
+        """
+        if not key or prompt_tokens <= 0:
+            return
+        cached = max(0, min(cached_tokens, prompt_tokens))
+        with self._session_lock:
+            previous = self._session_prefix.get(key)
+            prefix = prompt_tokens
+            if (
+                previous is not None
+                and previous[0] == backend_id
+                and previous[1] > 0
+                and cached * 2 < previous[1]
+            ):
+                prefix = cached
+            self._session_prefix[key] = (backend_id, prefix)
+            self._session_prefix.move_to_end(key)
+            while len(self._session_prefix) > SESSION_SERVED_MAX:
+                self._session_prefix.popitem(last=False)
 
     def _note_session_served(self, key: str, backend_id: str) -> None:
         with self._session_lock:

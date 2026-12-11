@@ -225,6 +225,7 @@ async def _run_attempt(
             result = adapter.restore_model(plan, invocation, result)
             latency_s = time.monotonic() - t0
             prompt_tokens, completion_tokens = adapter.extract_usage(result)
+            recorder.observe_result(result)
             recorder.success(
                 backend=use_backend,
                 model=plan.model,
