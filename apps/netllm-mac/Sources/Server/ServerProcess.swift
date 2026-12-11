@@ -171,7 +171,11 @@ final class ServerProcess: @unchecked Sendable {
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             proc.arguments = ["netllm", "serve", "-q", "--config", configPath.path]
         }
-        proc.environment = runtime.makeEnvironment()
+        var environment = runtime.makeEnvironment()
+        // This app holds the keep-awake IOPMAssertion itself (KeepAwake.swift);
+        // the agent must only report on it, not take a second one.
+        environment["NETLLM_KEEP_AWAKE_DELEGATE"] = KeepAwakePolicy.delegateBackend
+        proc.environment = environment
         // Menubar apps are "background" to macOS: without an explicit QoS
         // the agent child gets App Nap'd and can freeze at interpreter
         // startup (observed: serve subprocess suspended with ~0 CPU until
@@ -194,9 +198,13 @@ final class ServerProcess: @unchecked Sendable {
         try proc.run()
         process = proc
         if activityToken == nil {
+            // No App Nap and no automatic termination while the agent runs.
+            // Deliberately *not* `.userInitiated`: that also disables idle
+            // system sleep, which used to keep every Mac awake regardless of
+            // agent.keep_awake. Sleep is now KeepAwakeController's call.
             activityToken = ProcessInfo.processInfo.beginActivity(
-                options: [.userInitiated, .automaticTerminationDisabled],
-                reason: "Serving LAN inference requests"
+                options: [.userInitiatedAllowingIdleSystemSleep, .automaticTerminationDisabled],
+                reason: "Supervising the netllm agent"
             )
         }
         startHealthCheckLoop()

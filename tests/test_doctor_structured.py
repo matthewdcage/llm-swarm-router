@@ -46,6 +46,8 @@ FROZEN_CHECK_IDS = frozenset(
         "config.schema_version",
         "swarm.mdns_available",
         "swarm.peer_config",
+        "agent.keep_awake",
+        "agent.keep_awake_limits",
     }
 )
 

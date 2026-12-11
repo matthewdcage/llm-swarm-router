@@ -26,6 +26,7 @@ from netllm_core.doctor_checks import (
     extend_or_pass,
 )
 from netllm_core.harness_detection import detect as detect_harness
+from netllm_core.keep_awake import keep_awake_doctor_checks
 from netllm_core.known_harnesses import KNOWN_HARNESSES
 from netllm_core.local_providers import api_key_env_for
 from netllm_core.models import (
@@ -103,6 +104,8 @@ DOCTOR_CHECK_IDS = (
     "config.schema_version",
     "swarm.mdns_available",
     "swarm.peer_config",
+    "agent.keep_awake",
+    "agent.keep_awake_limits",
 )
 
 
@@ -513,6 +516,8 @@ def doctor_payload(
                 detail="No peer reported a conflicting view of this mesh.",
             )
         )
+
+    checks.extend(keep_awake_doctor_checks(service.keep_awake.snapshot()))
 
     return doctor_report(checks)
 

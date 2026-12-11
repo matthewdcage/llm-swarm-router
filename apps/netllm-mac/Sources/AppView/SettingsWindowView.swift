@@ -298,6 +298,7 @@ struct SettingsWindowView: View {
             }
             Text("Self-declared ceiling on this machine's own concurrent requests, broadcast to peers so least_load/local_spillover selection respects it. 0 = unlimited.")
                 .font(.caption).foregroundStyle(.secondary)
+            keepAwakeSettings
             gridRow("Agent ID", model.document.agent.agent_id)
             gridRow("Hostname", model.document.agent.hostname)
             gridRow("Listen", model.document.agent.listen)
@@ -310,6 +311,38 @@ struct SettingsWindowView: View {
                 Label("Open trusted-LAN swarm. Enable Require cluster token on the Swarm tab for untrusted networks.", systemImage: "info.circle")
                     .foregroundStyle(.secondary)
                     .font(.caption)
+            }
+        }
+    }
+
+    /// agent.keep_awake — saved with the rest of the Agent tab (hot-applied,
+    /// no restart). The live line and notes come from KeepAwakeController.
+    private var keepAwakeSettings: some View {
+        let keepAwake = MenubarAppModel.shared.keepAwake
+        let selected = KeepAwakeMode(wire: model.document.agent.keep_awake)
+        return VStack(alignment: .leading, spacing: 6) {
+            sectionHeader("Keep this Mac awake")
+            Picker("Keep awake", selection: Binding(
+                get: { KeepAwakeMode(wire: model.document.agent.keep_awake) },
+                set: { model.document.agent.keep_awake = $0.rawValue }
+            )) {
+                ForEach(KeepAwakeMode.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Text(selected.help)
+                .font(.caption).foregroundStyle(.secondary)
+            if let line = keepAwake.summary, keepAwake.mode == selected {
+                Label(line, systemImage: keepAwake.isAwake ? "cup.and.saucer.fill" : "moon.zzz")
+                    .font(.caption)
+                    .foregroundStyle(keepAwake.isAwake ? DesignTokens.ok : DesignTokens.warnText)
+            }
+            if selected != .off {
+                ForEach(keepAwake.notes, id: \.self) { note in
+                    Label(note, systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text("Uses a macOS power assertion: no administrator password needed. Lid-closed sleep is never overridden.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }

@@ -291,6 +291,17 @@ enum AgentAPI {
         return json["ok"] as? Bool ?? false
     }
 
+    /// Set `agent.keep_awake` on the running agent: persisted to config.toml
+    /// and hot-applied (POST /netllm/v1/admin/config), no restart.
+    static func setKeepAwake(baseURL: URL, mode: KeepAwakeMode) async -> Bool {
+        await postJSON(
+            baseURL: baseURL,
+            path: "/netllm/v1/admin/config",
+            body: ["agent": ["keep_awake": mode.rawValue]],
+            timeout: 15
+        ) != nil
+    }
+
     static func telemetry(baseURL: URL) async -> TelemetrySnapshot? {
         guard let json = await fetchJSON(
             baseURL: baseURL,
