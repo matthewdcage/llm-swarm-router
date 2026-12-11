@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
 from netllm_core.health import is_connect_failure
 from netllm_core.pool import is_capacity_error
+from netllm_core.usage_signals import UsageSignals, parse_usage_signals
 
 from netllm_agent.metrics import (
     COMPLETION_TOKENS_TOTAL,
@@ -33,7 +35,17 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["AccountingMixin", "AttemptRecorder", "_token_count"]
+__all__ = [
+    "AccountingMixin",
+    "AttemptRecorder",
+    "_token_count",
+    "signals_from_response",
+    "signals_from_sse_chunk",
+]
+
+# A non-null finish/stop reason in an SSE chunk (OpenAI sends
+# ``"finish_reason":null`` on every chunk; only the last one names it).
+_STOP_REASON_RE = re.compile(r'"(?:finish|stop)_reason"\s*:\s*"')
 
 # Substrings that can appear in an SSE frame carrying generated content. A
 # cheap pre-filter so a stream that never produces content (an immediate
@@ -89,6 +101,62 @@ def _event_carries_content(obj: Any) -> bool:
     return False
 
 
+def _stop_reason(obj: Any) -> str | None:
+    """finish_reason (OpenAI choices) / stop_reason (Anthropic) of one event."""
+    if not isinstance(obj, dict):
+        return None
+    for holder in (obj, obj.get("delta"), obj.get("message")):
+        if isinstance(holder, dict) and isinstance(holder.get("stop_reason"), str):
+            return holder["stop_reason"]
+    choices = obj.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if isinstance(choice, dict) and isinstance(
+                choice.get("finish_reason"), str
+            ):
+                return choice["finish_reason"]
+    return None
+
+
+def signals_from_response(result: Any) -> UsageSignals:
+    """Engine-measured signals from a non-streaming response body."""
+    if not isinstance(result, dict):
+        return UsageSignals()
+    return parse_usage_signals(result.get("usage"), finish_reason=_stop_reason(result))
+
+
+def signals_from_sse_chunk(chunk: str) -> UsageSignals:
+    """Engine-measured signals carried by one SSE chunk, if any.
+
+    The usage block rides on the final chunk (OpenAI
+    ``stream_options.include_usage``) or on ``message_start`` /
+    ``message_delta`` (Anthropic); the finish reason on the last choice
+    chunk or ``message_delta``. Cheap substring gates keep content chunks
+    from being parsed twice.
+    """
+    out = UsageSignals()
+    if '"usage"' not in chunk and not _STOP_REASON_RE.search(chunk):
+        return out
+    for line in chunk.split("\n"):
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            obj = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        usage = obj.get("usage")
+        if not isinstance(usage, dict):
+            message = obj.get("message")
+            usage = message.get("usage") if isinstance(message, dict) else None
+        out.merge(parse_usage_signals(usage, finish_reason=_stop_reason(obj)))
+    return out
+
+
 def _sse_carries_content(chunk: str) -> bool:
     """True when an SSE chunk contains at least one content-bearing event."""
     if not chunk:
@@ -131,7 +199,7 @@ class AttemptRecorder:
     ledger.
     """
 
-    __slots__ = ("_plan", "_recorded_failures", "_service", "_ttft_s")
+    __slots__ = ("_plan", "_recorded_failures", "_service", "_ttft_s", "_usage")
 
     def __init__(self, service: AgentService, plan: RequestPlan | None = None) -> None:
         self._service = service
@@ -147,6 +215,9 @@ class AttemptRecorder:
         # stamps it, and None forever on a non-streaming request — where TTFT
         # is not observable at all.
         self._ttft_s: float | None = None
+        # What the engine itself measured (load, TTFT, rates, cached prefix,
+        # reasoning tokens), from the response's usage block.
+        self._usage = UsageSignals()
 
     def observe_stream_chunk(self, chunk: str, *, started_at: float) -> None:
         """Stamp time-to-first-token at the first content-bearing SSE frame.
@@ -157,10 +228,17 @@ class AttemptRecorder:
         the one object every path already shares. Called once per streamed
         chunk; after the stamp is taken it is a single ``is not None`` test.
         """
-        if self._ttft_s is not None:
-            return
-        if _sse_carries_content(chunk):
+        if self._ttft_s is None and _sse_carries_content(chunk):
             self._ttft_s = max(0.0, time.monotonic() - started_at)
+        signals = signals_from_sse_chunk(chunk)
+        if signals:
+            self._usage.merge(signals)
+
+    def observe_result(self, result: Any) -> None:
+        """Read the engine-measured signals from a non-streaming body."""
+        signals = signals_from_response(result)
+        if signals:
+            self._usage.merge(signals)
 
     def success(
         self,
@@ -237,7 +315,10 @@ class AttemptRecorder:
         """
         pool = self._service.pool
         try:
-            exact = self._plan.exact_model_only if self._plan is not None else False
+            plan = self._plan
+            exact = plan.exact_model_only if plan is not None else False
+            estimate = plan.estimate if plan is not None else None
+            usage = self._usage
             served = pool.resolver.upstream_model(
                 model, backend, exact_model_only=exact
             )
@@ -252,7 +333,29 @@ class AttemptRecorder:
                 # How contended this request was: its speed is only a
                 # single-stream sample when it (mostly) ran alone.
                 concurrency=pool.mean_concurrency(backend.id, latency_s),
+                usage=usage,
+                # The engine's prompt count minus this is its hidden prompt.
+                # 0 means the estimator read nothing it knows: no baseline.
+                estimated_prompt_tokens=(
+                    estimate.prompt_tokens
+                    if estimate is not None and estimate.prompt_tokens > 0
+                    else None
+                ),
+                max_tokens=estimate.max_tokens if estimate is not None else None,
             )
+            if (
+                estimate is not None
+                and estimate.session_key
+                and usage.cached_tokens is not None
+            ):
+                # The engine reports its prefix cache: what this node now
+                # holds for the conversation is measured, not guessed.
+                pool.note_session_usage(
+                    estimate.session_key,
+                    backend.id,
+                    usage.prompt_tokens_total or prompt_tokens,
+                    usage.cached_tokens,
+                )
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("model state observe failed for %s: %s", backend.id, exc)
 
@@ -268,6 +371,7 @@ class AttemptRecorder:
         """Non-streaming twin of :meth:`success` — tokens come from the
         response body's ``usage`` object instead of an SSE chunk."""
         prompt, completion = self._service._usage_from_response(result)
+        self.observe_result(result)
         self.success(
             backend=backend,
             model=model,

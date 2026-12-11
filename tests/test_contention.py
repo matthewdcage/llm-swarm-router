@@ -176,7 +176,10 @@ def test_cold_load_sample_does_not_move_ttft() -> None:
     assert after is not None
     assert after.ttft_ms == ttft and after.prefill_tps == prefill
     assert after.decode_tps == decode
-    assert after.load_s == pytest.approx(15.4 - PROMPT / prefill, rel=0.01)
+    # A 50-token prompt is below PREFILL_SAMPLE_MIN_TOKENS, so no prefill
+    # rate was learned and the heuristic used its optimistic 1000 pp/s.
+    assert prefill is None
+    assert after.load_s == pytest.approx(15.4 - PROMPT / 1000.0, rel=0.01)
 
 
 def test_cold_load_on_a_row_never_seen_before() -> None:
