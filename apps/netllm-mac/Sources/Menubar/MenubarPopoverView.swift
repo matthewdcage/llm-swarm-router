@@ -421,7 +421,7 @@ struct MenubarPopoverView: View {
         }
         .padding(10)
         .background(DesignTokens.warnTint)
-        .netllmCardChrome()
+        .netllmCardChrome(glass: true)
     }
 
     private var checkForUpdatesRow: some View {

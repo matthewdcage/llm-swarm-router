@@ -7,13 +7,21 @@ enum LiquidGlassChrome {
     }
 }
 
+/// Card background for settings and menubar surfaces.
+///
+/// Settings content cards (Home, Preferences, Integrations) always use the
+/// solid token chrome. On macOS 26, applying `.glassEffect` to large content
+/// cards full of controls inside the settings `ScrollView` left the cards
+/// drawn as empty glass panes with none of their content visible. Liquid
+/// Glass belongs on small chrome-layer surfaces, so it is opt-in via `glass`.
 struct NetllmCardChrome: ViewModifier {
     var cornerRadius: CGFloat = DesignTokens.cornerRadius
+    var glass: Bool = false
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         #if LIQUID_GLASS_SDK
-        if #available(macOS 26.0, *), LiquidGlassChrome.isRuntimeAvailable {
+        if glass, #available(macOS 26.0, *), LiquidGlassChrome.isRuntimeAvailable {
             content
                 .glassEffect(.regular, in: shape)
         } else {
@@ -33,7 +41,10 @@ struct NetllmCardChrome: ViewModifier {
 }
 
 extension View {
-    func netllmCardChrome(cornerRadius: CGFloat = DesignTokens.cornerRadius) -> some View {
-        modifier(NetllmCardChrome(cornerRadius: cornerRadius))
+    func netllmCardChrome(
+        cornerRadius: CGFloat = DesignTokens.cornerRadius,
+        glass: Bool = false
+    ) -> some View {
+        modifier(NetllmCardChrome(cornerRadius: cornerRadius, glass: glass))
     }
 }
