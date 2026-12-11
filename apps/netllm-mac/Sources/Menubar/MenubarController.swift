@@ -271,6 +271,19 @@ final class MenubarController: NSObject, NSMenuDelegate {
             drainMenuItem = drain
             menu.addItem(drain)
 
+            let keepAwake = NSMenuItem(
+                title: "Keep Mac Awake While Serving",
+                action: #selector(toggleKeepAwake),
+                keyEquivalent: ""
+            )
+            keepAwake.state = model.keepAwake.mode == .off ? .off : .on
+            keepAwake.toolTip = model.keepAwake.summary
+            keepAwake.image = NSImage(
+                systemSymbolName: model.keepAwake.isAwake ? "cup.and.saucer.fill" : "cup.and.saucer",
+                accessibilityDescription: nil
+            )
+            menu.addItem(keepAwake)
+
             let restart = NSMenuItem(title: "Restart Agent", action: #selector(restartAgent), keyEquivalent: "")
             restart.image = NSImage(systemSymbolName: "arrow.clockwise.circle", accessibilityDescription: nil)
             menu.addItem(restart)
@@ -413,6 +426,10 @@ final class MenubarController: NSObject, NSMenuDelegate {
     @objc private func stopAgent() { model?.stopAgent() }
     @objc private func restartAgent() { model?.restartAgent() }
     @objc private func toggleDrain() { model?.toggleDrain() }
+    @objc private func toggleKeepAwake() {
+        guard let model else { return }
+        model.setKeepAwake(model.keepAwake.mode == .off)
+    }
     @objc private func copyEnv() { model?.copyEnv() }
     @objc private func checkForUpdates() { model?.checkForUpdates() }
     @objc private func openDashboard() { model?.openDashboard() }

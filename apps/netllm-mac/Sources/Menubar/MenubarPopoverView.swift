@@ -29,6 +29,9 @@ struct MenubarPopoverView: View {
                 }
                 primaryActions
                 agentActions
+                if model.isRunning {
+                    keepAwakeRow
+                }
                 if let updateLine = model.updateController.statusLabel {
                     updateBanner(updateLine)
                 } else {
@@ -66,6 +69,13 @@ struct MenubarPopoverView: View {
                     .foregroundStyle(statusTone)
             }
             Spacer(minLength: 0)
+            if model.isRunning && model.keepAwake.isAwake {
+                Image(systemName: "cup.and.saucer.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Keeping this Mac awake while serving")
+                    .accessibilityLabel("Keeping this Mac awake")
+            }
             Circle()
                 .fill(statusTone)
                 .frame(width: 8, height: 8)
@@ -405,6 +415,39 @@ struct MenubarPopoverView: View {
                 Button("Start Agent") { model.startAgent() }
                     .buttonStyle(.borderedProminent)
                     .accessibilityHint("Starts the netllm agent on the configured port")
+            }
+        }
+    }
+
+    /// agent.keep_awake. On = "while serving" (keeps "always" if chosen in
+    /// Settings). The first OS limit (lid, battery) is shown inline because
+    /// it is the one people trip over; Settings lists them all.
+    private var keepAwakeRow: some View {
+        let keepAwake = model.keepAwake
+        return VStack(alignment: .leading, spacing: 3) {
+            Toggle(isOn: Binding(
+                get: { keepAwake.mode != .off },
+                set: { model.setKeepAwake($0) }
+            )) {
+                Label(
+                    "Keep this Mac awake while serving",
+                    systemImage: keepAwake.isAwake ? "cup.and.saucer.fill" : "cup.and.saucer"
+                )
+                .font(.callout)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .accessibilityHint("Prevents idle sleep so this Mac stays available to the mesh")
+            if let line = keepAwake.summary {
+                Text(line)
+                    .font(.caption)
+                    .foregroundStyle(keepAwake.isAwake ? DesignTokens.okText : DesignTokens.warnText)
+            }
+            if let note = keepAwake.notes.first {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

@@ -12,7 +12,7 @@ Swift menubar application that supervises the netllm Python agent, exposes setti
 |------|------|
 | `Sources/App/` | Entry, delegate, lifecycle |
 | `Sources/Menubar/` | Menubar popover + AppKit menu fallback (`MenubarController`, `MenubarStatusFormatter`), telemetry poller, System Stats fly-out, Serving Stats submenu, optional gauge status items |
-| `Sources/Server/` | Process supervisor, control socket |
+| `Sources/Server/` | Process supervisor, control socket, keep-awake power assertions (`KeepAwake.swift`) |
 | `Sources/Config/` | TOML slices, CLI shim, `AgentAPI` HTTP client, `AgentHTTP` URL helper, branding, tokens |
 | `Sources/AppView/` | Settings (`SettingsWindowView`, `HomeTabView`, `IntegrationsTabView`, `PreferencesTabView`; `SettingsViewModel` live poll), welcome, about, glass chrome |
 | `Sources/Updater/` | GitHub Releases check, in-app install |
@@ -24,6 +24,7 @@ Swift menubar application that supervises the netllm Python agent, exposes setti
 
 - `Package.swift`: swift-tools **5.9** (CI: `macos-15` runner, Swift 6 compiler in Swift 5 mode, macOS 15 SDK)
 - SwiftUI views: `@MainActor`; gate Tahoe `glassEffect` behind `LIQUID_GLASS_SDK` in `build.sh`
+- **Keep awake** (`agent.keep_awake`, [docs/keep-awake.md](../../docs/keep-awake.md)): the agent owns the policy, the app owns the hold. `ServerProcess` launches the agent with `NETLLM_KEEP_AWAKE_DELEGATE=macos-app`; `MenubarAppModel.keepAwake` (`KeepAwakeController`) takes `PreventUserIdleSystemSleep` + `PreventSystemSleep` named `KeepAwakePolicy.assertionName` iff `KeepAwakePolicy.shouldHold` (agent running ∧ `status.keep_awake.backend == "macos-app"` ∧ `wanted`) on every `StatsPoller` tick, and releases on Stop, agent exit, `quitApp` and `applicationWillTerminate`. An agent the app did not launch holds its own assertion (`backend: "iokit"`) — never double-hold. `ServerProcess.beginActivity` uses `.userInitiatedAllowingIdleSystemSleep` (no App Nap) — **never `.userInitiated`**, which silently disables idle sleep for everyone (pinned by `tests/test_keep_awake.py`). No admin rights anywhere; the app never runs `pmset`, it only explains `disablesleep`/lid/battery/Low Power Mode (`KeepAwakeAdvisor`). UI: popover toggle + header cup icon, right-click menu item, Settings → Agent `keepAwakeSettings`. XCTest: `Tests/NetllmMacTests/KeepAwakeTests.swift` (fake `PowerAssertionAPI` + one real IOKit round trip)
 - In-app update must stop agent and free `:11400` — no manual **Stop** required first
 - **Updater verification is mandatory:** `UpdateController` compares versions with `VersionOrdering` (never `String.compare(.numeric)`). It downloads only when the release has `llm-swarm-router.dmg.sha256` (otherwise it opens the release page), and it verifies the staged file **before** moving it into the cache. A cached DMG is adopted only after a checksum match. Replacing the release DMG (for example with a locally notarized build) means replacing its `.sha256` sidecar too, or every in-app update fails closed. Tests: `Tests/NetllmMacTests/UpdateSidecarTests.swift`
 - Repo checkout does not update `/Applications/llm-swarm-router.app`; user upgrade: menubar **Updates** or bundled `macos-app-install.sh` (embedded under `Contents/Resources/Scripts/`); `scripts/upgrade-mac-app.sh` is repo-maintainer wrapper only

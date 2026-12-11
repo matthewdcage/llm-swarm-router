@@ -18,6 +18,7 @@ from netllm_cli.commands import (
     ignore,
     init_install,
     join_swarm,
+    keep_awake,
     observe,
     serve_lifecycle,
     sources,
@@ -65,6 +66,7 @@ app.command()(observe.peers)
 app.command("env")(observe.env_shell)
 app.command()(serve_lifecycle.serve)
 app.command()(observe.drain)
+app.command("keep-awake")(keep_awake.keep_awake)
 app.command()(observe.bench)
 app.command()(observe.status)
 app.command()(diagnose.test)

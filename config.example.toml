@@ -28,6 +28,11 @@ advertise = true
 # machine hits the cap — no other machine can impose a limit on this
 # one. 0 = unlimited (default; matches pre-existing behavior).
 # max_concurrency = 8
+# Keep this computer awake while serving models (docs/keep-awake.md).
+# "off" (default) | "while_serving" (a local engine is online) | "always".
+# Uses the OS's own lock (IOPMAssertion / logind inhibitor / Windows power
+# request); lid-close and critical-battery sleep still apply.
+# keep_awake = "while_serving"
 
 [discovery]
 # macOS default (netllm init): omlx, ollama, lmstudio, vllm

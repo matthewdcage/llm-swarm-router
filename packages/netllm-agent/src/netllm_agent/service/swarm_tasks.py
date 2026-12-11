@@ -257,6 +257,12 @@ class SwarmTasksMixin:
                 raise
             except Exception as exc:
                 logger.debug("engine state loop error: %s", exc)
+            try:
+                await self.refresh_keep_awake()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("keep-awake refresh error: %s", exc)
             await asyncio.sleep(ENGINE_POLL_S)
 
     async def _rediscovery_loop(self) -> None:
@@ -390,6 +396,8 @@ class SwarmTasksMixin:
             logger.warning("subnet peer scan failed: %s", exc)
 
     def stop_background(self) -> None:
+        # First, so the machine may sleep again even if a later step hangs.
+        self.keep_awake.close()
         self.swarm.stop_gossip()
         if self._mdns_advertiser:
             self._mdns_advertiser.stop()

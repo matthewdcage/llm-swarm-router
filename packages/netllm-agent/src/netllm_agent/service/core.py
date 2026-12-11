@@ -13,6 +13,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
+from netllm_core.keep_awake import KeepAwakeManager
 from netllm_core.machine_profile import MachineProfile
 from netllm_core.model_profile import ProfileStore
 from netllm_core.models import NetllmConfig
@@ -133,6 +134,10 @@ class AgentServiceCore:
         self._machine_ac_checked = 0.0
         self._bench_lock = asyncio.Lock()
         self._auto_bench_failed: dict[tuple[str, str], float] = {}
+        # agent.keep_awake (netllm_core.keep_awake). Constructing it touches
+        # no OS API; the first hold is taken by the background loop, or by
+        # apply_config when the mode changes on a running agent.
+        self.keep_awake = KeepAwakeManager(config.agent.keep_awake)
 
     def apply_config(self, merged: NetllmConfig) -> None:
         """Hot-apply a config change to the live router (no restart).
@@ -158,11 +163,33 @@ class AgentServiceCore:
         self.pool.mesh_coordinator = routing.mesh_coordinator
         self.pool.agent_role = merged.agent.role
         self.pool.agent_max_concurrency = max(0, merged.agent.max_concurrency)
+        self.keep_awake.set_mode(merged.agent.keep_awake)
         # Invalidate the provider-scan cache so backend overrides and
         # discovery edits take effect on the next request. [Seam S4]
         # The cache belongs to ``backends.py``; reach it through that
         # module's entry point instead of poking its private attribute.
         self.invalidate_local_scan_cache()
+
+    def serving_locally(self) -> bool:
+        """True when this machine can answer a model request itself: at
+        least one enabled local engine (not a peer, not cloud) is online.
+        The ``while_serving`` keep-awake input."""
+        return any(
+            backend.enabled
+            and backend.local
+            and not backend.cloud_provider
+            and not backend.id.startswith("peer:")
+            and backend.health.status == "online"
+            for backend in self.pool.backends
+        )
+
+    async def refresh_keep_awake(self) -> None:
+        """Feed the current serving state to the keep-awake manager.
+
+        Off the event loop: taking a hold is a D-Bus round trip on Linux and
+        a `pmset` read when the macOS app holds it.
+        """
+        await asyncio.to_thread(self.keep_awake.update, serving=self.serving_locally())
 
     def apply_runtime_strategy(self, strategy: str) -> None:
         """Adopt a routing strategy for this process only (never persisted).

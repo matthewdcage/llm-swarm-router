@@ -51,6 +51,7 @@ Install details: links in the table above.
 | **Menubar / tray** | Native Swift menubar + **Copy Client Env** | - |: |
 | **CLI** | `netllm status`, `discover`, `doctor` | Same | Same |
 | **Config edit** | Settings window or `netllm config-edit` | `netllm config-edit` | `netllm config-edit` |
+| **Keep awake** ([keep-awake.md](keep-awake.md)) | IOPMAssertion; popover toggle, Settings, `netllm keep-awake` | logind inhibitor lock; `netllm keep-awake` | Power request; `netllm keep-awake` |
 
 Menubar **Open Dashboard** opens `/ui/`. **Copy Client Env** exports editor vars. Rebuild the menubar app if `/ui/` returns 404 (embedded agent stale).
 

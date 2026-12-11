@@ -22,6 +22,7 @@ from netllm_core.doctor_checks import (
     doctor_report,
     extend_or_pass,
 )
+from netllm_core.keep_awake import keep_awake_doctor_checks
 from netllm_core.models import NetllmConfig
 from netllm_discovery.local import scan_local_providers
 
@@ -234,6 +235,8 @@ DOCTOR_CHECK_IDS = (
     "swarm.mdns_advertise",
     "swarm.mdns_multicast",
     "swarm.overlay_vpn_fallback",
+    "agent.keep_awake",
+    "agent.keep_awake_limits",
 )
 
 #: Rich markup per severity for the check inventory.
@@ -738,6 +741,10 @@ def doctor(  # noqa: PLR0912, PLR0915 - one check per branch by design
                         )
         except Exception:
             pass
+
+    from netllm_cli.commands.keep_awake import fetch_keep_awake_state
+
+    checks.extend(keep_awake_doctor_checks(fetch_keep_awake_state(cfg)))
 
     payload = doctor_report(checks)
     issues = payload["issues"]

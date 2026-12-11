@@ -31,6 +31,24 @@ struct NetllmConfigDocument: Codable, Sendable {
         var agent_id: String = ""
         var hostname: String = ""
         var max_concurrency: Int = 0
+        /// `off` | `while_serving` | `always` (KeepAwakeMode).
+        var keep_awake: String = "off"
+
+        init() {}
+
+        // Tolerant decode: a key an older config export lacks keeps its
+        // default instead of failing the whole document.
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            listen = try c.decodeIfPresent(String.self, forKey: .listen) ?? listen
+            role = try c.decodeIfPresent(String.self, forKey: .role) ?? role
+            advertise = try c.decodeIfPresent(Bool.self, forKey: .advertise) ?? advertise
+            agent_id = try c.decodeIfPresent(String.self, forKey: .agent_id) ?? agent_id
+            hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? hostname
+            max_concurrency = try c.decodeIfPresent(Int.self, forKey: .max_concurrency)
+                ?? max_concurrency
+            keep_awake = try c.decodeIfPresent(String.self, forKey: .keep_awake) ?? keep_awake
+        }
     }
 
     struct RoutingPolicy: Codable, Sendable, Identifiable {
