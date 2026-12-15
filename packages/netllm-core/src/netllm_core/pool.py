@@ -99,6 +99,28 @@ def is_capacity_error(status_code: int | None, message: str | None) -> bool:
     return any(marker in msg for marker in _CAPACITY_MARKERS)
 
 
+# Wording engines use when a prompt is too large for them: over the model's
+# context limit, or more than memory allows right now. Matched in the message
+# because a peer agent re-wraps the engine's reply.
+_TOO_LARGE_MARKERS = (
+    "prefill_memory_exceeded",
+    "prefill memory guard",
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+)
+
+# How long a refused prompt size is remembered. Short, because the limit is
+# often free memory, which comes back.
+TOO_LARGE_TTL_S = 300.0
+
+
+def is_too_large_error(message: str | None) -> bool:
+    """True when an upstream refused this request for its prompt size."""
+    msg = (message or "").lower()
+    return any(marker in msg for marker in _TOO_LARGE_MARKERS)
+
+
 class RouterPool:
     """Manages backends with health cache and routing selection."""
 
@@ -165,6 +187,9 @@ class RouterPool:
         # that yielded because it was much slower (full nodes are filtered
         # out by the caps before scoring and never count as either).
         self.sticky_hits = 0
+        # (backend id, served model) -> (prompt tokens refused as too large,
+        # time.monotonic() when that is forgotten).
+        self._too_large: dict[tuple[str, str], tuple[int, float]] = {}
         # Backends benched at once because nothing was listening.
         self.connect_cooldowns: dict[str, int] = {}
         # Set by the agent once its background state loop runs: a stale
@@ -504,6 +529,68 @@ class RouterPool:
             entry.last_check_epoch_s = time.time()
             backend.health.status = "offline"
             backend.health.last_check_epoch_s = entry.last_check_epoch_s
+
+    def _served_key(
+        self, model: str, backend: Backend, exact_model_only: bool
+    ) -> tuple[str, str]:
+        served = self.resolver.upstream_model(
+            model, backend, exact_model_only=exact_model_only
+        )
+        return backend.id, served or model
+
+    def note_too_large(
+        self,
+        backend: Backend,
+        model: str,
+        prompt_tokens: int,
+        *,
+        exact_model_only: bool = False,
+    ) -> None:
+        """``backend`` refused a prompt of this (estimated) size."""
+        if prompt_tokens <= 0:
+            return
+        key = self._served_key(model, backend, exact_model_only)
+        now = time.monotonic()
+        known = self._too_large.get(key)
+        if known is not None and now < known[1]:
+            prompt_tokens = min(prompt_tokens, known[0])
+        self._too_large[key] = (prompt_tokens, now + TOO_LARGE_TTL_S)
+
+    def note_prompt_served(
+        self,
+        backend: Backend,
+        model: str,
+        prompt_tokens: int,
+        *,
+        exact_model_only: bool = False,
+    ) -> None:
+        """A prompt this size worked: forget a refusal it disproves."""
+        if not self._too_large:
+            return
+        key = self._served_key(model, backend, exact_model_only)
+        known = self._too_large.get(key)
+        if known is not None and prompt_tokens >= known[0]:
+            self._too_large.pop(key, None)
+
+    def _without_too_large(
+        self,
+        rows: list[Backend],
+        model: str,
+        estimate: RequestEstimate | None,
+        *,
+        exact_model_only: bool = False,
+    ) -> list[Backend]:
+        """``rows`` minus those that recently refused a prompt this size."""
+        need = estimate.prompt_tokens if estimate is not None else 0
+        if not self._too_large or need <= 0:
+            return rows
+        now = time.monotonic()
+        kept: list[Backend] = []
+        for b in rows:
+            known = self._too_large.get(self._served_key(model, b, exact_model_only))
+            if known is None or now >= known[1] or need < known[0]:
+                kept.append(b)
+        return kept
 
     def mark_success(self, backend: Backend, latency_ms: float | None = None) -> None:
         key = backend.cache_key()
@@ -902,6 +989,7 @@ class RouterPool:
                 prefer_provider=prefer_provider,
                 cloud_provider_allowlist=cloud_provider_allowlist,
                 extra_candidates=extra_candidates,
+                estimate=estimate,
             )
             if pooled is not None:
                 return pooled
@@ -949,6 +1037,14 @@ class RouterPool:
             # attempts re-hitting them — walk on to the next candidate
             # (typically a healthy LAN peer) instead.
             all_candidates = [b for b in all_candidates if b.id not in exclude_ids]
+        # A remembered refusal is a guess about now: if it would rule out
+        # everyone, try them anyway.
+        all_candidates = (
+            self._without_too_large(
+                all_candidates, model, estimate, exact_model_only=exact_model_only
+            )
+            or all_candidates
+        )
         if not all_candidates:
             return self._select_capability_pool_fallback(
                 model,
@@ -1421,6 +1517,7 @@ class RouterPool:
         prefer_provider: str | None = None,
         cloud_provider_allowlist: frozenset[str] | None = None,
         extra_candidates: list[Backend] | None = None,
+        estimate: RequestEstimate | None = None,
     ) -> Backend | None:
         """``local_spillover`` for ``routing.model_pools`` requests.
 
@@ -1448,6 +1545,10 @@ class RouterPool:
         )
         if not literal and not overflow:
             return None
+        literal_fit = self._without_too_large(literal, model, estimate)
+        overflow_fit = self._without_too_large(overflow, model, estimate)
+        if literal_fit or overflow_fit:
+            literal, overflow = literal_fit, overflow_fit
 
         literal_remotes = [b for b in literal if not b.local]
         if literal_remotes:
