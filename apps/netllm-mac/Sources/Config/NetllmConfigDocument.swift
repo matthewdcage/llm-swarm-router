@@ -274,6 +274,12 @@ struct BackendStatus: Identifiable, Sendable {
     /// Cloud provider id ("openai", "anthropic", …) when this row was
     /// materialized from [cloud.providers.<id>]; empty for local/peer rows.
     var cloudProvider: String = ""
+
+    /// Every served model by name, for the Backends page.
+    var modelNamesLine: String {
+        models.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            .joined(separator: " · ")
+    }
 }
 
 /// One cloud provider's model catalog from
