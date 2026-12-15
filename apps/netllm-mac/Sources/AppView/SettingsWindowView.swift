@@ -1010,6 +1010,13 @@ struct SettingsWindowView: View {
                 Text(backend.baseURL).font(.caption).foregroundStyle(.secondary)
                 Text("\(backend.modelCount) models · in-flight \(backend.inFlight) · \(backend.local ? "local" : "remote")")
                     .font(.caption2)
+                if !backend.models.isEmpty {
+                    Text(backend.modelNamesLine)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(.vertical, 4)
@@ -1080,11 +1087,12 @@ struct EditableStringList: View {
     var placeholder: String
     var defaultNew: String
     /// Known-good candidates (docs/models-ux-plan.md phase A). Non-empty
-    /// enables the picker menu and per-row soft validation; free typing
+    /// enables the picker and per-row soft validation; free typing
     /// stays allowed either way (offline hosts are legitimate values).
     var suggestions: [SchemaSuggestion] = []
 
     @State private var rowIDs: [UUID] = []
+    @State private var pickerOpen = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1106,17 +1114,19 @@ struct EditableStringList: View {
             }
             HStack {
                 Button("Add", action: add)
-                if !unusedSuggestions.isEmpty {
-                    Menu {
-                        ForEach(unusedSuggestions) { suggestion in
-                            Button(suggestion.label) { append(suggestion.value) }
-                        }
-                    } label: {
+                // `|| pickerOpen`: a poll that briefly finds the agent
+                // unreachable empties the suggestions, and dropping the
+                // button would close the popover under the user.
+                if !unusedSuggestions.isEmpty || pickerOpen {
+                    Button { pickerOpen = true } label: {
                         Image(systemName: "plus.circle")
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
+                    .buttonStyle(.borderless)
                     .help("Add a known value")
+                    .accessibilityLabel("Add a known value")
+                    .popover(isPresented: $pickerOpen, arrowEdge: .bottom) {
+                        SuggestionPicker(suggestions: unusedSuggestions, onPick: append)
+                    }
                 }
             }
         }
