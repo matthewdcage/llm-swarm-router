@@ -400,10 +400,20 @@ class SwarmRegistry:
                 rows.append(b)
         return rows
 
-    def _peer_backend_models(self, peer: PeerRecord) -> list[str]:
-        """Union model IDs the peer serves directly (local rows only)."""
+    def _peer_backend_models(self, peer: PeerRecord) -> list[str] | None:
+        """Union model IDs the peer serves directly (local rows only).
+
+        A stopped engine keeps its last catalog in the report, marked
+        ``offline``; those models can't be served. None means every engine
+        the peer has is stopped — not ``[]``, which reads as "catalog
+        unknown, might serve anything".
+        """
+        rows = [b for b in self._peer_local_rows(peer) if b.enabled]
+        running = [b for b in rows if b.health.status != "offline"]
+        if rows and not running:
+            return None
         models: set[str] = set()
-        for b in self._peer_local_rows(peer):
+        for b in running:
             models.update(b.health.models)
         return sorted(models)
 
@@ -446,6 +456,9 @@ class SwarmRegistry:
                     break
             agent_base = f"{listen}/v1"
             models = self._peer_backend_models(peer)
+            if models is None:
+                logger.debug("skip peer %s: no engine running", peer.agent_id)
+                continue
             out.append(
                 Backend(
                     id=f"peer:{peer.agent_id}",
