@@ -400,22 +400,24 @@ class SwarmRegistry:
                 rows.append(b)
         return rows
 
-    def _peer_backend_models(self, peer: PeerRecord) -> list[str] | None:
-        """Union model IDs the peer serves directly (local rows only).
+    def _peer_backend_models(self, peer: PeerRecord) -> tuple[list[str], list[str]]:
+        """``(served, stopped)`` model IDs on the peer's own engines.
 
         A stopped engine keeps its last catalog in the report, marked
-        ``offline``; those models can't be served. None means every engine
-        the peer has is stopped — not ``[]``, which reads as "catalog
-        unknown, might serve anything".
+        ``offline``: those models can't be served as of that report.
         """
+        served: set[str] = set()
+        stopped: set[str] = set()
+        for b in self._peer_local_rows(peer):
+            if b.enabled:
+                (stopped if b.health.status == "offline" else served).update(
+                    b.health.models
+                )
+        return sorted(served), sorted(stopped - served)
+
+    def _all_engines_stopped(self, peer: PeerRecord) -> bool:
         rows = [b for b in self._peer_local_rows(peer) if b.enabled]
-        running = [b for b in rows if b.health.status != "offline"]
-        if rows and not running:
-            return None
-        models: set[str] = set()
-        for b in running:
-            models.update(b.health.models)
-        return sorted(models)
+        return bool(rows) and all(b.health.status == "offline" for b in rows)
 
     def _peer_in_flight(self, peer: PeerRecord) -> int:
         """Heartbeat-reported concurrent load on the peer's own providers."""
@@ -455,8 +457,9 @@ class SwarmRegistry:
                     path_kind = kind
                     break
             agent_base = f"{listen}/v1"
-            models = self._peer_backend_models(peer)
-            if models is None:
+            models, stopped = self._peer_backend_models(peer)
+            if not stopped and self._all_engines_stopped(peer):
+                # An empty catalog would read as "might serve anything".
                 logger.debug("skip peer %s: no engine running", peer.agent_id)
                 continue
             out.append(
@@ -471,6 +474,7 @@ class SwarmRegistry:
                     max_concurrency=max(0, peer.max_concurrency),
                     peer_listen_candidates=[u for u, _ in candidates],
                     peer_path_kind=path_kind,
+                    offline_models=stopped,
                 )
             )
         return out

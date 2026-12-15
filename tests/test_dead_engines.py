@@ -139,10 +139,14 @@ def test_refused_cloud_row_is_still_tried() -> None:
 # ------------------------------------------------------------------- peers
 
 
-def _peer(*rows: tuple[str, str, list[str]]) -> PeerRecord:
+def _peer(
+    *rows: tuple[str, str, list[str]],
+    agent_id: str = "mini",
+    ip: str = "192.168.1.11",
+) -> PeerRecord:
     return PeerRecord(
-        agent_id="mini",
-        listen_url="http://192.168.1.11:11400",
+        agent_id=agent_id,
+        listen_url=f"http://{ip}:11400",
         backends=[
             Backend(
                 id=provider,
@@ -164,10 +168,98 @@ def test_peer_offers_only_models_of_engines_that_are_up() -> None:
     assert row.health.models == ["bge-m3"]
 
 
-def test_peer_with_every_engine_stopped_is_not_a_candidate() -> None:
+def _mesh(scoring: str, *peers: PeerRecord) -> RouterPool:
+    registry = SwarmRegistry(NetllmConfig())
+    for peer in peers:
+        registry.register_peer(peer)
+    pool = _pool([], {}, scoring)
+    up = {"status": "online", "models": [], "model_count": 0}
+    patch("netllm_core.pool.probe_agent_health_sync", return_value=up).start()
+    pool.merge_backends(registry.peer_agent_backends())
+    return pool
+
+
+def _peer_walk(pool: RouterPool, model: str) -> list[str]:
+    tried: list[str] = []
+    while b := pool.select_backend(
+        model, "least_load", attempt=len(tried) + 1, exclude_ids=set(tried)
+    ):
+        tried.append(b.id)
+    return tried
+
+
+@pytest.mark.parametrize("scoring", ["legacy", "eta"])
+def test_peer_with_a_stopped_engine_is_skipped_while_another_has_the_model(
+    scoring: str,
+) -> None:
+    down = _peer(("omlx", "offline", ["qwen4"]), agent_id="mini")
+    up = _peer(("omlx", "online", ["qwen4"]), agent_id="mbp", ip="192.168.1.12")
+    assert _peer_walk(_mesh(scoring, down, up), "qwen4") == ["peer:mbp"]
+
+
+@pytest.mark.parametrize("scoring", ["legacy", "eta"])
+@pytest.mark.parametrize("other", [[], [("ollama", "online", ["bge-m3"])]])
+def test_only_holder_is_tried_once_though_reported_stopped(
+    scoring: str, other: list
+) -> None:
+    """The report can be 25 s old: the engine may be back already."""
+    pool = _mesh(scoring, _peer(("omlx", "offline", ["qwen4"]), *other))
+    assert _peer_walk(pool, "qwen4") == ["peer:mini"]
+    assert _peer_walk(pool, "never-heard-of-it") == []
+
+
+def test_peer_with_no_known_models_and_no_engine_is_not_offered() -> None:
     """An empty model list would read as "might serve anything"."""
     registry = SwarmRegistry(NetllmConfig())
-    registry.register_peer(_peer(("omlx", "offline", ["qwen4"])))
+    registry.register_peer(_peer(("omlx", "offline", [])))
     assert registry.peer_agent_backends() == []
-    registry.register_peer(_peer(("omlx", "online", ["qwen4"])))
-    assert len(registry.peer_agent_backends()) == 1
+
+
+# -------------------------------------------------------- engines coming back
+
+
+def _tick(pool: RouterPool, seconds: float) -> None:
+    """Age every health entry instead of moving the process clock."""
+    for entry in pool._health_cache.values():
+        entry.last_check -= seconds
+
+
+@pytest.mark.parametrize("scoring", ["legacy", "eta"])
+@pytest.mark.parametrize("known", [[], [RUNNING]], ids=["unknown", "known"])
+def test_engine_that_just_started_is_used_by_the_next_request(
+    scoring: str, known: list[str]
+) -> None:
+    """Under the agent's background refresh, with every other match down."""
+    holder, starting = _engine(9003, [ASKED]), _engine(9004, known)
+    up: dict[str, list[str]] = {}
+    pool = _pool([holder, starting], up, scoring)
+    pool.serve_stale_health = True
+    pool.refresh_stale_health()
+    assert _walk(pool, local_only=True)[0] == "e9003"
+    up[starting.base_url] = [RUNNING]
+    _tick(pool, 2)  # well inside offline_retry_s: no background re-check yet
+    assert _walk(pool, local_only=True)[0] == "e9004"
+
+
+@pytest.mark.parametrize("scoring", ["legacy", "eta"])
+def test_running_engine_with_an_empty_list_stays_a_candidate(scoring: str) -> None:
+    """An engine can answer before it has listed its models."""
+    starting = _engine(9004, [])
+    pool = _pool([starting], {starting.base_url: []}, scoring)
+    pool.serve_stale_health = True
+    pool.refresh_stale_health()
+    assert _walk(pool, local_only=True) == ["e9004"]
+
+
+def test_an_outage_does_not_probe_on_every_request() -> None:
+    from netllm_core import pool as pool_mod
+
+    pool = _pool([_engine(9003, [ASKED])], {}, "eta")
+    pool.serve_stale_health = True
+    pool.refresh_stale_health()
+    _tick(pool, 2)
+    probe = pool_mod.probe_openai_compat_sync
+    before = probe.call_count
+    for _ in range(20):
+        pool.select_backend(ASKED, "least_load")
+    assert probe.call_count - before == 1
