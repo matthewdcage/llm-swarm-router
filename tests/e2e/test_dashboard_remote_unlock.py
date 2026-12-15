@@ -97,3 +97,19 @@ def test_correct_token_unlocks_config_for_the_tab(
     assert page.evaluate("() => state.status && state.status.hostname") == "e2e-remote"
     # The token is never rendered into the page.
     assert TOKEN not in page.content()
+
+
+def test_unlock_confirms_with_a_toast(
+    page,  # noqa: ANN001
+    remote_agent: RunningServer,
+) -> None:
+    """The last step of the unlock called `toast`, which is the `#toast` div."""
+    _open(page, remote_agent)
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.fill("#auth-token-input", TOKEN)
+    page.click("#auth-token-submit")
+    page.locator("#auth-bar").wait_for(state="hidden", timeout=90_000)
+    # The toast follows the bar in the same task. Its text outlives the fade.
+    assert errors == []
+    assert page.locator("#toast").text_content() == "Unlocked for this tab"
