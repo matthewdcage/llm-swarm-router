@@ -8,9 +8,12 @@ route.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from typing import Any
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Awaitable
+from typing import Any, TypeVar
 
+import anyio
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from netllm_sdk_anthropic.client import AnthropicUpstreamError
@@ -19,6 +22,44 @@ from netllm_sdk_openai.client import OpenAIUpstreamError
 from netllm_agent.errors import parse_inference_json
 from netllm_agent.routes.context import RouteContext
 from netllm_agent.service import AgentCapacityExceeded, SourceCapacityExceeded
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+
+async def _cancel_when_caller_leaves(
+    request: Request, scope: anyio.CancelScope
+) -> None:
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+    scope.cancel()
+
+
+async def unless_caller_leaves(request: Request, work: Awaitable[T]) -> T:
+    """Await ``work``, cancelling it if the caller hangs up first.
+
+    Nothing else notices a hang-up before there is a response to send: a
+    non-streaming call, and a stream still waiting for its first chunk, ran to
+    completion (and failed over to the next machine) for nobody. Long prompts
+    whose callers had timed out kept engines busy for minutes that way.
+    Cancelling closes the upstream connection, so a peer agent sees the same
+    hang-up and the engine can stop; ``CancelledError`` is not a backend
+    failure, so nothing is retried or counted against the machine.
+
+    Call it only once the body has been read: it consumes ``receive``. The
+    work runs in the caller's own task because ``served_by_headers`` reads a
+    context variable set on the way. Once a stream has its first chunk,
+    ``StreamingResponse`` does its own listening.
+    """
+    with anyio.CancelScope() as scope:
+        watcher = asyncio.create_task(_cancel_when_caller_leaves(request, scope))
+        try:
+            return await work
+        finally:
+            watcher.cancel()
+    logger.info("caller left %s early; request cancelled", request.url.path)
+    raise HTTPException(status_code=499, detail="Client closed request")
 
 
 async def started_stream(gen: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -80,10 +121,13 @@ def register(ctx: RouteContext) -> None:
 
         try:
             if stream:
-                stream_body = await started_stream(
-                    service.proxy_chat_completion_stream(
-                        payload, headers=request.headers
-                    )
+                stream_body = await unless_caller_leaves(
+                    request,
+                    started_stream(
+                        service.proxy_chat_completion_stream(
+                            payload, headers=request.headers
+                        )
+                    ),
                 )
                 return StreamingResponse(
                     stream_body,
@@ -92,7 +136,10 @@ def register(ctx: RouteContext) -> None:
                 )
             return _with_served_by(
                 response,
-                await service.proxy_chat_completion(payload, headers=request.headers),
+                await unless_caller_leaves(
+                    request,
+                    service.proxy_chat_completion(payload, headers=request.headers),
+                ),
             )
         except SourceCapacityExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -116,8 +163,11 @@ def register(ctx: RouteContext) -> None:
 
         try:
             if stream:
-                stream_body = await started_stream(
-                    service.proxy_responses_stream(payload, headers=request.headers)
+                stream_body = await unless_caller_leaves(
+                    request,
+                    started_stream(
+                        service.proxy_responses_stream(payload, headers=request.headers)
+                    ),
                 )
                 return StreamingResponse(
                     stream_body,
@@ -126,7 +176,9 @@ def register(ctx: RouteContext) -> None:
                 )
             return _with_served_by(
                 response,
-                await service.proxy_responses(payload, headers=request.headers),
+                await unless_caller_leaves(
+                    request, service.proxy_responses(payload, headers=request.headers)
+                ),
             )
         except SourceCapacityExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -145,7 +197,9 @@ def register(ctx: RouteContext) -> None:
         try:
             return _with_served_by(
                 response,
-                await service.proxy_embeddings(payload, headers=request.headers),
+                await unless_caller_leaves(
+                    request, service.proxy_embeddings(payload, headers=request.headers)
+                ),
             )
         except SourceCapacityExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -171,8 +225,11 @@ def register(ctx: RouteContext) -> None:
 
         try:
             if stream:
-                stream_body = await started_stream(
-                    service.proxy_messages_stream(payload, headers=request.headers)
+                stream_body = await unless_caller_leaves(
+                    request,
+                    started_stream(
+                        service.proxy_messages_stream(payload, headers=request.headers)
+                    ),
                 )
                 return StreamingResponse(
                     stream_body,
@@ -180,7 +237,10 @@ def register(ctx: RouteContext) -> None:
                     headers=service.served_by_headers(),
                 )
             return _with_served_by(
-                response, await service.proxy_messages(payload, headers=request.headers)
+                response,
+                await unless_caller_leaves(
+                    request, service.proxy_messages(payload, headers=request.headers)
+                ),
             )
         except SourceCapacityExceeded as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
