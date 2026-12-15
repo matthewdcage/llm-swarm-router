@@ -19,7 +19,7 @@ export OPENAI_API_KEY=netllm-local
 
 ## Client configuration (all tools)
 
-Use the same pattern for **Cursor, Claude Code, Codex, Honcho, Hermes Agent, Continue, Cline, curl, and custom apps**:
+Use the same pattern for **Cursor, Claude Code, Codex, Honcho, Hermes Agent, Pi, Continue, Cline, curl, and custom apps**:
 
 | Setting | Value |
 |---------|--------|
@@ -35,7 +35,7 @@ Verify after wiring: `./netllm test --model <your-model>` (add `--api anthropic`
 
 Non-standard sampling knobs (`top_k`, `min_p`, `repeat_penalty`, …) are accepted on the OpenAI-compatible routes and forwarded to backends that support them — netllm normalizes the payload for the upstream (including aliasing `repeat_penalty` to `repetition_penalty` for OpenAI-format backends such as vLLM), so tools that send Ollama/LM Studio-style options keep working through the router.
 
-Per-tool UI steps below; Honcho-specific connector sharding: [honcho-integration.md](honcho-integration.md). Hermes Agent (CLI/TUI): [hermes-agent-integration.md](hermes-agent-integration.md).
+Per-tool UI steps below; Honcho-specific connector sharding: [honcho-integration.md](honcho-integration.md). Hermes Agent (CLI/TUI): [hermes-agent-integration.md](hermes-agent-integration.md). Pi: [pi-agent-integration.md](pi-agent-integration.md).
 
 ## Cursor
 
@@ -111,26 +111,18 @@ For cloud Anthropic failover, set a real `ANTHROPIC_API_KEY` and add an `[[routi
   (F-39). If Codex's TUI misbehaves, check `./netllm doctor` and the agent log
   first; see [cli-source-routing-plan.md](cli-source-routing-plan.md) Phase 3.5.
 
-## Pi Agent ([earendil-works/pi](https://github.com/earendil-works/pi))
+## Pi ([earendil-works/pi](https://github.com/earendil-works/pi))
 
-Native OpenAI-compatible provider support, no plugin needed. Edit
-`~/.pi/agent/models.json`:
+Full guide: [pi-agent-integration.md](pi-agent-integration.md). An extension gives Pi the router's live chat model list, so there is no list of model ids to maintain.
 
-```json
-{
-  "providers": {
-    "netllm": {
-      "baseUrl": "http://127.0.0.1:11400/v1",
-      "api": "openai-completions",
-      "apiKey": "netllm-local",
-      "models": ["<model id from ./netllm models>"]
-    }
-  }
-}
+```bash
+./netllm connect pi-agent    # prints the copy command for the extension
+pi --list-models netllm
 ```
 
-**Known source** (optional): use `apiKey: "netllm-pi-agent"` and the
-`pi-agent` block from [config.example.toml](../config.example.toml).
+`~/.pi/agent/models.json` is only needed for a non-default URL or key, or to set context size, image input and thinking levels for a model.
+
+**Known source** (optional): the extension already sends `netllm-pi-agent`; add the `pi-agent` block from [config.example.toml](../config.example.toml) or run `./netllm connect pi-agent --toggle`.
 
 ## Gemini CLI / Google Antigravity
 

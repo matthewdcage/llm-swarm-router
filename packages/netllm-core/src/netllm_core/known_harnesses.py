@@ -81,6 +81,13 @@ KNOWN_HARNESSES: tuple[KnownHarness, ...] = (
         install_hint="pip install hermes-agent",
         docs_url="https://hermes-agent.nousresearch.com/docs/integrations/providers",
     ),
+    KnownHarness(
+        id="pi-agent",
+        display_name="Pi",
+        cli_commands=("pi",),
+        install_hint="npm install -g @earendil-works/pi-coding-agent",
+        docs_url="https://github.com/earendil-works/pi",
+    ),
 )
 
 _BY_ID: dict[str, KnownHarness] = {h.id: h for h in KNOWN_HARNESSES}

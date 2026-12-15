@@ -191,8 +191,8 @@ upstream_read_timeout_s = 120.0
 # id = "codex"
 # description = "OpenAI Codex CLI"
 #
-# Pi Agent (earendil-works/pi) -- native OpenAI-compatible provider
-# (api = "openai-completions" in ~/.pi/agent/models.json), no plugin needed.
+# Pi (earendil-works/pi) -- extension that reads the live model list; run
+# `netllm connect pi-agent`. See docs/pi-agent-integration.md.
 # [[routing.sources]]
 # id = "pi-agent"
 # description = "Pi coding agent"

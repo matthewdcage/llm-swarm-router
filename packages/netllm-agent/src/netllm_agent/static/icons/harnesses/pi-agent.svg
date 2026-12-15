@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img" width="24" height="24"><title>Pi</title><style>
+/* Loaded through an &lt;img&gt; tag, so `currentColor` cannot inherit from the
+   page; the media query adapts the mark to the viewer's theme instead. */
+svg { --ink: #1d1d1f; }
+@media (prefers-color-scheme: dark) { svg { --ink: #f5f5f7; } }
+.s { fill: none; stroke: var(--ink); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+</style><path class="s" d="M3.5 8.2C4.4 6.3 5.7 5.6 7.6 5.6H20.5"/><path class="s" d="M9 5.6C9 11.4 8.4 15.6 6 19"/><path class="s" d="M15.6 5.6V15.8C15.6 18 16.6 19 18 19 19 19 19.8 18.5 20.3 17.6"/></svg>

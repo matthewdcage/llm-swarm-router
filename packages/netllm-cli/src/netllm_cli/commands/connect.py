@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,8 @@ from netllm_core.known_harnesses import KNOWN_HARNESSES, get_known_harness
 from netllm_cli.commands._common import _config_path_option, _normalize_agent_url
 from netllm_cli.ui import console, listen_url, print_error, print_warnings
 
+_HARNESS_FILES = Path(__file__).resolve().parents[1] / "harness_files"
+
 
 @dataclass(frozen=True)
 class _HarnessGuide:
@@ -27,6 +30,18 @@ class _HarnessGuide:
     codex_toml: str | None = None
     client_config_path: str | None = None
     client_config: str | None = None
+    # A file netllm ships for the harness to load, and where the user copies it.
+    client_file: Path | None = None
+    client_file_dest: str | None = None
+
+    @property
+    def client_file_install(self) -> str | None:
+        """Copy command to print. Never run by netllm (see `connect_tool`)."""
+        if self.client_file is None or self.client_file_dest is None:
+            return None
+        dest_dir = self.client_file_dest.rpartition("/")[0]
+        source = shlex.quote(str(self.client_file))
+        return f"mkdir -p {dest_dir} && cp {source} {self.client_file_dest}"
 
 
 def _guides(
@@ -136,6 +151,37 @@ def _guides(
                 "  show_reasoning: true\n"
             ),
         ),
+        "pi-agent": _HarnessGuide(
+            "pi-agent",
+            "openai",
+            (),
+            (
+                "The extension lists the router's live chat models in Pi; opening "
+                "/model refreshes them.",
+                "models.json only needs the block above for a non-default URL or "
+                "key. Merge it, do not replace the file.",
+                "Entries under providers.netllm.models still set context size, "
+                "image input and thinking levels for models the router lists.",
+                "Verify: pi --list-models netllm",
+                "Full guide: docs/pi-agent-integration.md",
+            ),
+            client_config_path="~/.pi/agent/models.json",
+            client_config=json.dumps(
+                {
+                    "providers": {
+                        "netllm": {
+                            # Pi rejects a provider that lists models without it.
+                            "api": "openai-completions",
+                            "baseUrl": base_v1,
+                            "apiKey": virtual_key,
+                        }
+                    }
+                },
+                indent=2,
+            ),
+            client_file=_HARNESS_FILES / "pi" / "netllm.js",
+            client_file_dest="~/.pi/agent/extensions/netllm.js",
+        ),
     }
 
 
@@ -219,6 +265,9 @@ def _build_payload(
         "codex_toml": guide.codex_toml,
         "client_config_path": guide.client_config_path,
         "client_config": guide.client_config,
+        "client_file": str(guide.client_file) if guide.client_file else None,
+        "client_file_dest": guide.client_file_dest,
+        "client_file_install": guide.client_file_install,
         "docs_url": known.docs_url,
         "sources_toggle": f"netllm sources toggle {harness_id}",
         "toggle_result": toggle_result,
@@ -230,7 +279,7 @@ def connect_tool(
         ...,
         help=(
             "Harness id: claude-code, codex, cursor, gemini-cli, "
-            "honcho, buzz, hermes-agent"
+            "honcho, buzz, hermes-agent, pi-agent"
         ),
     ),
     url: str | None = typer.Option(
@@ -322,6 +371,12 @@ def connect_tool(
     if guide.codex_toml:
         console.print("\n[bold]~/.codex/config.toml[/]")
         console.print(guide.codex_toml)
+
+    if guide.client_file_install:
+        console.print(f"\n[bold]{guide.client_file_dest}[/]")
+        console.print("Install (copy-paste, not run by netllm):")
+        # soft_wrap: a hard-wrapped path would paste as two broken commands.
+        console.print(guide.client_file_install, soft_wrap=True, highlight=False)
 
     if guide.client_config:
         label = guide.client_config_path or "Client config"

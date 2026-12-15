@@ -12,6 +12,7 @@ struct IntegrationsTabView: View {
         ("codex", "Codex CLI", "codex"),
         ("honcho", "Honcho", "honcho"),
         ("hermes-agent", "Hermes Agent", "hermes-agent"),
+        ("pi-agent", "Pi", "pi-agent"),
     ]
 
     var body: some View {

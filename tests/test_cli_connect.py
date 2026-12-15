@@ -125,3 +125,21 @@ def test_connect_hermes_agent_json_includes_yaml_snippet(tmp_path: Path) -> None
     assert payload["client_config_path"] == "~/.hermes/config.yaml"
     assert "provider: litellm" in payload["client_config"]
     assert "11400/v1" in payload["client_config"]
+
+
+def test_connect_pi_agent_prints_a_working_copy_command(tmp_path: Path) -> None:
+    cfg_path = _cfg_path(tmp_path)
+    with patch("netllm_cli.commands.connect._check_agent_health", return_value=True):
+        args = ["connect", "pi-agent", "--config", str(cfg_path)]
+        text = runner.invoke(cli_main.app, args)
+        result = runner.invoke(cli_main.app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["virtual_key"] == "netllm-pi-agent"
+    assert Path(payload["client_file"]).is_file()
+    assert payload["client_file_dest"] == "~/.pi/agent/extensions/netllm.js"
+    # One line, however narrow the terminal: it is meant to be pasted.
+    assert payload["client_file_install"] in text.output
+    provider = json.loads(payload["client_config"])["providers"]["netllm"]
+    assert provider["baseUrl"].endswith(":11400/v1")
+    assert provider["api"] == "openai-completions"

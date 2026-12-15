@@ -140,6 +140,33 @@ const INTEGRATION_CLIENTS = [
     }),
   },
   {
+    id: "pi-agent",
+    label: "Pi",
+    harnessId: "pi-agent",
+    api: "openai",
+    sourceKey: "netllm-pi-agent",
+    where: "~/.pi/agent/extensions/netllm.js — the model list comes from this agent",
+    steps: [
+      "Run ./netllm connect pi-agent and paste the copy command it prints. It installs a Pi extension that reads the live model list.",
+      "The block below is only needed for a non-default URL or key. Merge it into the file, do not replace it.",
+      "Open /model in Pi to refresh the list. Context size, image input and thinking levels come from your own models.json entries.",
+    ],
+    snippet: (ctx) => ({
+      label: "~/.pi/agent/models.json",
+      lines: [
+        "{",
+        '  "providers": {',
+        '    "netllm": {',
+        '      "api": "openai-completions",',
+        `      "baseUrl": ${configQuote(ctx.openaiBase)},`,
+        `      "apiKey": ${configQuote(ctx.apiKey)}`,
+        "    }",
+        "  }",
+        "}",
+      ],
+    }),
+  },
+  {
     id: "vscode-copilot",
     label: "VS Code + Copilot",
     api: "openai",

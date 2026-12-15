@@ -1,7 +1,7 @@
 # Integrating a CLI agent / harness (Axis F)
 
 A *harness* is an external AI coding CLI or editor pointed at netllm — Claude
-Code, Codex CLI, Gemini CLI, Cursor, Honcho, Buzz today.
+Code, Codex CLI, Gemini CLI, Cursor, Honcho, Buzz, Hermes Agent, Pi today.
 
 > **Axis F's machinery does not exist yet, and this guide will not pretend it
 > does.** [PROGRAM.md](PROGRAM.md)'s addendum designs `HarnessSpec`,
@@ -37,6 +37,11 @@ Code, Codex CLI, Gemini CLI, Cursor, Honcho, Buzz today.
    it, omitting your entry means `netllm connect <id>` passes validation and
    then raises `KeyError` in the primary onboarding command.
    Phase 8 added the parity assert that catches this.
+   If the harness loads a file netllm ships (an extension or plugin), put it
+   under `packages/netllm-cli/src/netllm_cli/harness_files/<harness>/` and set
+   `client_file` / `client_file_dest`; `connect` prints the copy command and
+   never runs it. Pi is the worked example, tested by
+   `tests/test_pi_extension.py`.
 3. **An icon file** matching the naming convention.
 4. **Attribution**, if the harness should be routable as a source: a
    `routing.sources` entry with `match.user_agent_contains`, or the virtual
