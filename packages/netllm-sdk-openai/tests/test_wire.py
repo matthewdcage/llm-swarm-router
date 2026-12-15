@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from netllm_sdk_openai.wire import (
+    _stream_error,
     build_chat_wire_body,
     iter_chat_completion_sse_lines,
     read_chat_completion_json,
@@ -176,3 +177,31 @@ async def test_iter_sse_connect_error_matches_sdk_shape() -> None:
         ):
             pass
     assert str(exc_info.value) == "Connection error."
+
+
+@pytest.mark.parametrize(
+    ("payload", "text", "status"),
+    [
+        ({"error": {"message": "boom", "type": "server_error"}}, "boom", None),
+        ({"error": {"message": "too big", "code": "x_y"}}, "too big (x_y)", None),
+        ({"error": {"message": "slow down", "code": 429}}, "slow down", 429),
+        ({"error": "plain text"}, "plain text", None),
+        # OpenRouter's shape: the error rides on a chunk.
+        (
+            {"object": "chat.completion.chunk", "choices": [], "error": {"code": 502}},
+            "upstream error",
+            502,
+        ),
+    ],
+)
+def test_stream_error_payload_is_a_failure(
+    payload: dict, text: str, status: int | None
+) -> None:
+    failure = _stream_error(payload)
+    assert failure is not None
+    assert str(failure) == text
+    assert failure.status_code == status
+
+
+def test_null_stream_error_is_a_normal_chunk() -> None:
+    assert _stream_error({"object": "chat.completion.chunk", "error": None}) is None
