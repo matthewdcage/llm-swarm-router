@@ -57,6 +57,7 @@ __all__ = [
     "ScoreCandidate",
     "ScoredCandidate",
     "RequestEstimate",
+    "decision_inputs",
     "effective_parallel",
     "estimate_request",
     "filter_fit",
@@ -196,6 +197,9 @@ class ScoreCandidate:
     states: list[ModelState] = field(default_factory=list)
     rtt_ms: float = 0.0
     substitute: bool = False
+    # This router's own requests here that finished so recently that the
+    # reported engine queue may still count them.
+    own_finished: int = 0
 
 
 @dataclass
@@ -365,8 +369,33 @@ def _ahead(cand: ScoreCandidate) -> int:
     """Requests ahead of a new one (engine queue when known, else the
     router's own in-flight count)."""
     state = _best_state(cand)
-    engine_queue = state.queue_depth if state is not None else None
-    return max(engine_queue or 0, cand.backend.in_flight)
+    engine_queue = (state.queue_depth if state is not None else None) or 0
+    # The engine's count is a snapshot. Our own requests that finished since
+    # are still in it, and would make an idle machine look busy.
+    return max(engine_queue - cand.own_finished, cand.backend.in_flight)
+
+
+def decision_inputs(cand: ScoreCandidate) -> dict[str, Any]:
+    """What the scorer knew about this candidate, for the decision history."""
+    state = _best_state(cand)
+    out: dict[str, Any] = {"ahead": _ahead(cand), "rtt_ms": round(cand.rtt_ms, 1)}
+    if state is not None:
+        for name in (
+            "loaded",
+            "load_s",
+            "context_len",
+            "queue_running",
+            "queue_waiting",
+            "prefill_tps",
+            "decode_tps",
+            "parallel_eff",
+            "prompt_overhead_uncached",
+            "samples",
+        ):
+            value = getattr(state, name)
+            if value is not None:
+                out[name] = round(value, 1) if isinstance(value, float) else value
+    return out
 
 
 def candidate_load(cand: ScoreCandidate) -> float:
