@@ -1587,7 +1587,7 @@ async function unlockWithToken(token) {
   }
   hideAuthBar();
   setBanner("");
-  toast("Unlocked for this tab");
+  showToast("Unlocked for this tab");
 }
 
 // Section key -> default draft object, built by walking a fetched
