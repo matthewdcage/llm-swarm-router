@@ -42,6 +42,7 @@ __all__ = [
     "MAX_MODEL_STATE_ROWS",
     "MODEL_STATE_WIRE_VERSION",
     "OVERHEAD_MAX_ESTIMATE",
+    "PEER_REPORT_LAG_S",
     "PREFILL_SAMPLE_MIN_TOKENS",
     "ModelState",
     "ModelStateStore",
@@ -94,6 +95,11 @@ PREFILL_SAMPLE_MIN_TOKENS = 256
 # An engine-reported load shorter than this is not a load worth a cold
 # penalty (some engines report a few ms for "already resident").
 _REPORTED_LOAD_MIN_S = 0.5
+# Engines that report every real load themselves. A slow first token from one
+# of these is never guessed to be a load. Live: 261 s spent queueing behind
+# another prompt was learned as load time and left a Mac mini that loads in
+# 7-10 s with load_s = 44.
+_LOAD_REPORTING_ENGINES = frozenset({"omlx"})
 # Hidden prompt overhead (engine prompt_tokens minus the router's estimate)
 # is learned only while the estimate is at most this large: past it, the
 # chars/4 estimator's own error (±15 %) is as large as a typical hidden
@@ -119,7 +125,15 @@ _FIT_GRID_STEP = 0.05
 DRIFT_RATIO = 2.0
 DRIFT_SAMPLES = 3
 # Never merged from another row (identity, or process-local tracking).
-_LOCAL_ONLY_FIELDS = ("backend_id", "model", "drift", "fit_window")
+_LOCAL_ONLY_FIELDS = ("backend_id", "model", "drift", "fit_window", "served_mono")
+# Engines whose agent reports every resident model. A peer that stops listing
+# a model on one of these has unloaded it; on any other engine a missing row
+# only means nobody could tell.
+_RESIDENCY_REPORTING_ENGINES = frozenset({"ollama", "lmstudio", "omlx"})
+# A heartbeat can be this old when it is read (the 10 s interval plus the
+# peer's own 5 s engine poll). A model that answered us within it is loaded,
+# whatever the older report says.
+PEER_REPORT_LAG_S = 15.0
 # Fields reset when an engine's settings fingerprint changes.
 _PASSIVE_FIELDS = (
     "prefill_tps",
@@ -229,6 +243,8 @@ class ModelState:
     fit_window: list[tuple[float, float]] = field(
         default_factory=list, repr=False, compare=False
     )
+    # Monotonic time of the last response this router got from it; local only.
+    served_mono: float = field(default=0.0, repr=False, compare=False)
 
     @property
     def key(self) -> tuple[str, str]:
@@ -258,7 +274,7 @@ class ModelState:
     def to_wire(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for f in fields(self):
-            if f.name in ("drift", "fit_window"):
+            if f.name in ("drift", "fit_window", "served_mono"):
                 continue
             value = getattr(self, f.name)
             if value is None or value == "":
@@ -433,13 +449,22 @@ class ModelStateStore:
             )
             uncached_prompt = prompt_total - (cached or 0)
 
-            if usage.load_s is not None:
+            if usage.load_s is not None or usage.ttft_s is not None:
                 # Exact: the engine says whether (and how long) it loaded.
-                loaded_s = usage.load_s
+                # One that times its own first token but mentions no load
+                # did not load: oMLX leaves the field out at 1 s or less.
+                loaded_s = usage.load_s or 0.0
                 load_s = loaded_s if loaded_s >= _REPORTED_LOAD_MIN_S else None
                 first_token_s = usage.ttft_s
                 if first_token_s is None and ttft_s is not None:
                     first_token_s = max(0.0, ttft_s - loaded_s)
+                usable = True
+            elif state.engine in _LOAD_REPORTING_ENGINES:
+                # It would have reported a load, so this response is missing
+                # its timings (an aborted stream). The wait could be queueing
+                # or prefill: it says nothing, least of all "a load".
+                loaded_s = 0.0
+                load_s = first_token_s = None
                 usable = True
             else:
                 loaded_s = 0.0
@@ -486,6 +511,7 @@ class ModelStateStore:
             # least for now) resident.
             state.installed = True
             state.loaded = True
+            state.served_mono = time.monotonic()
             state.samples += 1
             state.updated_epoch_s = time.time()
             if "passive" not in state.source.split("+"):
@@ -518,13 +544,24 @@ class ModelStateStore:
 
         The peer is the authority for its own engines; our *passive*
         observations of forwards to it are kept on the same key as a
-        fallback (an older peer sends no rows at all).
+        fallback (an older peer sends no rows at all). Kept speeds are still
+        true of an unloaded model; "loaded" is not. Live: a MacBook had
+        unloaded its model 18 minutes earlier, the row still said loaded,
+        and it was sent two requests that each waited out a reload.
         """
         with self._lock:
             incoming = best_row_per_model(rows)
             for state in self.rows_for(backend_id):
-                if state.model not in incoming and "passive" not in state.source:
+                if state.model in incoming:
+                    continue
+                if "passive" not in state.source:
                     del self._rows[state.key]
+                    continue
+                state.queue_running = state.queue_waiting = None
+                if state.engine in _RESIDENCY_REPORTING_ENGINES and not _just_served(
+                    state
+                ):
+                    state.loaded = False
             for model, original in incoming.items():
                 # Copy: the PeerRecord keeps its own list, and passive
                 # observations must never write into a peer's report.
@@ -546,6 +583,8 @@ class ModelStateStore:
                     # forwards to it describes the old settings.
                     _reset_passive(existing)
                 if existing is not None and "passive" in existing.source:
+                    if row.loaded is False and _just_served(existing):
+                        row.loaded = True
                     existing.merge(row)
                     continue
                 self._rows[(backend_id, model)] = row
@@ -690,6 +729,13 @@ def best_row_per_model(rows: Iterable[ModelState]) -> dict[str, ModelState]:
         if current is None or _row_rank(row) < _row_rank(current):
             best[row.model] = row
     return best
+
+
+def _just_served(state: ModelState) -> bool:
+    return (
+        state.served_mono > 0
+        and time.monotonic() - state.served_mono < PEER_REPORT_LAG_S
+    )
 
 
 def _reset_passive(state: ModelState) -> None:

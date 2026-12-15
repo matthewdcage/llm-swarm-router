@@ -99,6 +99,11 @@ def midstream_drop(after_n: int) -> dict[str, Any]:
     return {"behavior": "midstream_drop", "after_n": after_n}
 
 
+def error_frame(after_n: int, error: dict[str, Any]) -> dict[str, Any]:
+    """A 200 stream that reports failure in-band: N frames, error, [DONE]."""
+    return {"behavior": "error_frame", "after_n": after_n, "error": error}
+
+
 def bad_json() -> dict[str, Any]:
     return {"behavior": "bad_json"}
 
@@ -383,6 +388,19 @@ class FakeFarm:
                 stream=_FarmByteStream(
                     frames, drop_after=int(behavior.get("after_n", 1))
                 ),
+                headers={"content-type": "text/event-stream"},
+            )
+        if kind == "error_frame":
+            frames = self._stream_frames(
+                backend, endpoint, served, behavior.get("chunks"), usage_in_final=True
+            )[: int(behavior.get("after_n", 1))]
+            frames.append(
+                f"data: {json.dumps({'error': behavior['error']})}\n\n".encode()
+            )
+            frames.append(b"data: [DONE]\n\n")
+            return httpx.Response(
+                200,
+                stream=_FarmByteStream(frames),
                 headers={"content-type": "text/event-stream"},
             )
         if kind == "ok_stream" or (kind == "ok" and wants_stream):

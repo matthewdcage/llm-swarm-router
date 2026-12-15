@@ -122,6 +122,8 @@ def test_capacity_failure_does_not_trip_offline(_mock: object) -> None:
     assert is_capacity_error(502, "Error code: 502 - Model 'x' is busy") is True
     assert is_capacity_error(409, "conflict") is True
     assert is_capacity_error(400, "prefill_memory_exceeded: too large") is True
+    # oMLX aborting a running request: in-band, so there is no status.
+    assert is_capacity_error(None, "process memory limit exceeded") is True
     assert is_capacity_error(500, "boom") is False
     pool.mark_failure(backend, capacity=True)
     assert pool.is_healthy(backend) is True
