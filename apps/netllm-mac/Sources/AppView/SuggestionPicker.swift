@@ -82,6 +82,10 @@ struct SuggestionPicker: View {
                     }
                 }
                 .frame(height: min(CGFloat(matches.count) * Self.rowHeight, Self.maxListHeight))
+                // A new filter starts at the top. Without this a list scrolled
+                // down stays at its old offset, past the end of a short
+                // result, and shows nothing. Live changes keep the offset.
+                .id(query)
             }
         }
         .padding(12)
