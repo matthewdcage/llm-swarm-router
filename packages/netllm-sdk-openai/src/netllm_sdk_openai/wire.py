@@ -145,6 +145,27 @@ def _raise_for_status(status_code: int, body: bytes) -> None:
     )
 
 
+def _stream_error(parsed: dict[str, Any]) -> OpenAIUpstreamError | None:
+    """The failure an SSE payload reports, or None for a normal chunk.
+
+    Once a stream has opened with 200, an engine can only report a failure
+    in-band: ``data: {"error": {...}}`` and then ``[DONE]`` (live: oMLX's
+    memory aborts). Forwarding that as an ordinary chunk made the attempt
+    count as a success.
+    """
+    error = parsed.get("error")
+    if not error:
+        return None
+    body = error if isinstance(error, dict) else {"message": str(error)}
+    message = str(body.get("message") or "upstream error")
+    code = body.get("code")
+    if isinstance(code, str) and code and code not in message:
+        # Callers classify on the text, so the code has to be in it.
+        message = f"{message} ({code})"
+    status = code if isinstance(code, int) and 400 <= code <= 599 else None
+    return OpenAIUpstreamError(message, status_code=status, error_body=body)
+
+
 def _wrap_transport(exc: Exception) -> OpenAIUpstreamError:
     if isinstance(exc, httpx.HTTPStatusError):
         body = exc.response.content
@@ -234,6 +255,10 @@ async def iter_chat_completion_sse_lines(
                     parsed = json.loads(payload)
                 except json.JSONDecodeError:
                     parsed = None
+                failure = _stream_error(parsed) if isinstance(parsed, dict) else None
+                if failure is not None:
+                    await response.aclose()
+                    raise failure
                 if isinstance(parsed, dict) and parsed.get("object") == (
                     "chat.completion.chunk"
                 ):

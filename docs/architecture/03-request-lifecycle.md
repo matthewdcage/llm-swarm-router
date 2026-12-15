@@ -234,6 +234,9 @@ observability fix for a real field incident.
   *full now, not broken*: the backend is excluded for this request only and is **not** counted
   toward the offline trip. This prevents a loaded-but-working machine from being blackholed
   for `offline_retry_s` while its work piles onto survivors.
+- **Too large for this machine.** `is_too_large_error()` recognises a refusal of the prompt's
+  size. The peer's other addresses are skipped (same machine), the next machine is tried, and
+  the size is remembered for `TOO_LARGE_TTL_S`. It never counts toward the offline trip.
 - **Load-aware strategies keep balancing on retries.** `least_load`, `latency_weighted`,
   `round_robin`, `local_spillover` are not downgraded to `failover` on attempt 2+.
 - **Streaming is not retried after first byte.** Once any chunk has reached the client,

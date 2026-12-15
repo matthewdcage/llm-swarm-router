@@ -11,7 +11,7 @@ the resident model (the rule ``local._probe_url`` states for scans).
 
 | Engine    | Endpoints                                  | Authoritative       |
 |-----------|--------------------------------------------|---------------------|
-| oMLX      | admin status, ``/admin/api/stats|activity`` | no                  |
+| oMLX      | ``/v1/models/status``, ``/api/status``, ... | yes (whole catalog) |
 | Ollama    | ``/api/ps``                                | yes (resident set)  |
 | LM Studio | ``/api/v0/models``                         | yes (whole catalog) |
 | vLLM      | ``/metrics`` + ``/v1/models``              | no                  |
@@ -44,7 +44,7 @@ __all__ = [
     "service_root",
 ]
 
-AUTHORITATIVE_PROVIDERS = frozenset({"ollama", "lmstudio"})
+AUTHORITATIVE_PROVIDERS = frozenset({"ollama", "lmstudio", "omlx"})
 _PROBE_TIMEOUT_S = 2.0
 
 
@@ -253,64 +253,107 @@ def parse_vllm_models(body: Any) -> list[ModelState]:
 # -- oMLX --------------------------------------------------------------------
 
 
+def _omlx_free_mb(activity: Any, stats: Any, models: Any) -> int | None:
+    """Memory left before oMLX starts refusing and aborting requests.
+
+    ``memory_pressure`` counts the whole process (weights, KV cache, live
+    prompts); the model-only figures are the fallback.
+    """
+    for payload in (activity, stats):
+        active = payload.get("active_models") if isinstance(payload, dict) else None
+        pressure = active.get("memory_pressure") if isinstance(active, dict) else None
+        if isinstance(pressure, dict) and pressure.get("enabled"):
+            used = _int(pressure.get("current_bytes"))
+            limit = _int(pressure.get("hard_bytes"))
+            if used is not None and limit:
+                return max(0, limit - used) >> 20
+    if isinstance(models, dict):
+        used = _int(models.get("current_model_memory"))
+        limit = _int(models.get("final_ceiling"))
+        if used is not None and limit:
+            return max(0, limit - used) >> 20
+    return None
+
+
+def _omlx_queue(status: Any, activity: Any) -> tuple[int | None, int | None]:
+    """``(running, waiting)``. oMLX's "active" count includes the waiting."""
+    active = waiting = None
+    if isinstance(status, dict):
+        active = _int(status.get("active_requests"))
+        waiting = _int(status.get("waiting_requests"))
+    nested = activity.get("active_models") if isinstance(activity, dict) else None
+    if active is None and isinstance(nested, dict):
+        active = _int(nested.get("total_active_requests"))
+        waiting = _int(nested.get("total_waiting_requests"))
+    if active is None:
+        return None, waiting
+    return max(0, active - (waiting or 0)), waiting
+
+
 def parse_omlx_state(
-    status: Any = None, stats: Any = None, activity: Any = None
-) -> list[ModelState]:
-    """oMLX admin payloads → rows for every loaded model.
+    status: Any = None, stats: Any = None, activity: Any = None, models: Any = None
+) -> list[ModelState] | None:
+    """oMLX payloads → a row per model, or None when none lists what is loaded.
+
+    ``models`` (``/v1/models/status``) covers the whole catalog with a
+    ``loaded`` flag and the context limit oMLX enforces; ``status``
+    (``/api/status``) only names the loaded models. Either one enumerates
+    the resident set, so ``[]`` is a real "nothing is loaded".
 
     oMLX reports queue and throughput engine-wide. The queue is shared, so
-    it is attributed to every loaded model. The throughput averages are
-    attributed to the primary model only: assigning one model's tok/s to
-    another would mis-rank them.
+    it is attributed to every model. The throughput averages are attributed
+    to the first loaded model only: assigning one model's tok/s to another
+    would mis-rank them.
     """
-    loaded: list[str] = []
-    primary = ""
-    for payload in (status, stats):
+    loaded: dict[str, bool] = {}
+    context: dict[str, int | None] = {}
+    entries = models.get("models") if isinstance(models, dict) else None
+    listed = status.get("loaded_models") if isinstance(status, dict) else None
+    if isinstance(entries, list):
+        for item in entries:
+            if not isinstance(item, dict) or not isinstance(item.get("loaded"), bool):
+                continue
+            for name in (_model_name(item), str(item.get("model_alias") or "")):
+                if name:
+                    loaded[name] = item["loaded"]
+                    context[name] = _int(item.get("max_context_window")) or None
+    elif isinstance(listed, list):
+        loaded = {name: True for item in listed if (name := _model_name(item))}
+    else:
+        return None
+
+    running, waiting = _omlx_queue(status, activity)
+    free_mb = _omlx_free_mb(activity, stats, models)
+    prefill = decode = cache = None
+    for payload in (stats, status):
         if not isinstance(payload, dict):
             continue
-        for key in ("loaded_models", "active_models"):
-            items = payload.get(key)
-            if isinstance(items, list):
-                for item in items:
-                    name = _model_name(item)
-                    if name and name not in loaded:
-                        loaded.append(name)
-        p = payload.get("primary_model") or payload.get("current_model")
-        if isinstance(p, dict):
-            p = p.get("id") or p.get("name")
-        if p and not primary:
-            primary = str(p)
-    if primary and primary not in loaded:
-        loaded.insert(0, primary)
-    if not primary and loaded:
-        primary = loaded[0]
-
-    running = waiting = None
-    prefill = decode = cache = None
-    if isinstance(activity, dict):
-        running = _int(activity.get("active_requests"))
-        waiting = _int(activity.get("waiting_requests"))
-    if isinstance(stats, dict):
-        if running is None:
-            running = _int(stats.get("total_active_requests"))
-        if waiting is None:
-            waiting = _int(stats.get("total_waiting_requests"))
-        prefill = _float(stats.get("avg_prefill_tps")) or None
-        decode = _float(stats.get("avg_generation_tps")) or None
-        eff = _float(stats.get("cache_efficiency"))
-        if eff is not None:
+        prefill = prefill or _float(payload.get("avg_prefill_tps")) or None
+        decode = decode or _float(payload.get("avg_generation_tps")) or None
+        eff = _float(payload.get("cache_efficiency"))
+        if cache is None and eff is not None:
             cache = min(1.0, eff / 100.0 if eff > 1.0 else eff)
 
+    # ``status`` leaves out built-in helpers that are always "loaded" and
+    # generate nothing (live: MarkItDown), so its first entry is the model
+    # the averages describe.
+    real = [_model_name(item) for item in listed] if isinstance(listed, list) else []
+    primary = next(
+        (name for name in (*real, *loaded) if loaded.get(name)),
+        "",
+    )
     out: list[ModelState] = []
-    for name in loaded:
+    for name, is_loaded in loaded.items():
         state = ModelState(
             backend_id="",
             model=name,
             engine="omlx",
             installed=True,
-            loaded=True,
+            loaded=is_loaded,
+            context_len=context.get(name),
             queue_running=running,
             queue_waiting=waiting,
+            gpu_free_mb=free_mb,
         )
         if name == primary:
             state.engine_prefill_tps = prefill
@@ -423,17 +466,16 @@ async def poll_engine_state(
         return list(by_model.values())
     if provider == "omlx":
         status = None
-        for path in ("/api/server-info", "/api/status", "/admin/api/status"):
+        for path in ("/api/status", "/admin/api/status"):
             status = await _get_json(client, f"{root}{path}", **kw)
             if isinstance(status, dict):
                 break
+        models = await _get_json(client, f"{root}/v1/models/status", **kw)
         stats = await _get_json(
             client, f"{root}/admin/api/stats", params={"scope": "session"}, **kw
         )
         activity = await _get_json(client, f"{root}/admin/api/activity", **kw)
-        if status is None and stats is None and activity is None:
-            return None
-        return parse_omlx_state(status, stats, activity)
+        return parse_omlx_state(status, stats, activity, models)
     if provider == "strata":
         health = await _get_json(client, f"{root}/health", **kw)
         models = await _get_json(client, f"{root}/v1/models", **kw)
