@@ -755,6 +755,10 @@ class Backend(BaseModel):
     peer_listen_candidates: list[str] = Field(default_factory=list)
     # Kind of the URL backing base_url (lan, vpn, …) when known.
     peer_path_kind: str = ""
+    # Peer rows only: models whose engine the peer last reported stopped. Kept
+    # apart from health.models so the peer is tried for them only when nothing
+    # that is running has the model. Local bookkeeping, never sent.
+    offline_models: list[str] = Field(default_factory=list, exclude=True)
 
     @computed_field  # type: ignore[prop-decorator]
     @property

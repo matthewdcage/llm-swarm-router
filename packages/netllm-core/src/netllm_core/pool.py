@@ -60,6 +60,9 @@ CONCURRENCY_HISTORY = 512
 # Defaults; per-pool values come from [routing] config.
 HEALTH_TTL_S = 30.0
 OFFLINE_RETRY_S = 10.0
+# When every match for a request is stopped, look again for an engine that has
+# just started, at most this often.
+STOPPED_RECHECK_S = 1.0
 MAX_FAILURES = 3
 
 
@@ -72,6 +75,9 @@ class _HealthEntry:
     # arithmetic — a wall clock can jump backwards (NTP, sleep/wake) and
     # that must never widen or collapse the health TTL. Published only.
     last_check_epoch_s: float = 0.0
+    # Nothing was listening at the last check (as opposed to an engine that
+    # answered with an error, or was slow).
+    refused: bool = False
 
 
 # Capacity rejections: the backend is healthy but full right now (busy
@@ -504,6 +510,7 @@ class RouterPool:
             )
         if immediate or entry.failures >= self.max_failures:
             entry.online = False
+            entry.refused = immediate
             # Stamp the trip time so the offline re-probe window
             # (offline_retry_s) counts from now, not the last probe.
             entry.last_check = time.monotonic()
@@ -516,6 +523,7 @@ class RouterPool:
         entry = self._health_cache.setdefault(key, _HealthEntry())
         entry.failures = 0
         entry.online = True
+        entry.refused = False
         entry.last_check = time.monotonic()
         entry.last_check_epoch_s = time.time()
         backend.health.status = "online"
@@ -634,7 +642,11 @@ class RouterPool:
         online = is_online(status)
         now_epoch = time.time()
         self._health_cache[key] = _HealthEntry(
-            last_check=now, online=online, failures=0, last_check_epoch_s=now_epoch
+            last_check=now,
+            online=online,
+            failures=0,
+            last_check_epoch_s=now_epoch,
+            refused=status.get("status") == "offline",
         )
         backend.health.status = status.get("status", "unknown")
         backend.health.http_status = status.get("http_status")
@@ -707,6 +719,39 @@ class RouterPool:
             self._backends, limit=limit, capability=capability
         )
 
+    def stopped_engines(self) -> list[Backend]:
+        """Enabled engines on this machine where nothing is listening and whose
+        models are unknown. They can't be matched to a request, only reported."""
+        return [b for b in self._backends if b.enabled and self._stopped_blind(b)]
+
+    def _stopped_blind(self, backend: Backend) -> bool:
+        # Local only: a cloud row made from the caller's own key has no catalog
+        # either, and one refused connection must not rule it out.
+        if not backend.local or backend.health.models:
+            return False
+        cached = self._health_cache.get(backend.cache_key())
+        return cached is not None and cached.refused
+
+    def _split_by_health(
+        self, rows: list[Backend]
+    ) -> tuple[list[Backend], list[Backend]]:
+        """``(up, last_resort)`` for rows that match a request.
+
+        An unknown catalog means "might serve anything", which is useful for
+        a running engine with no ``/models`` route. For a stopped one it
+        would claim every request, so those are dropped. A stopped engine
+        that is known to have the model stays as the last resort: it may
+        have been refused during a restart that has since finished.
+        """
+        up: list[Backend] = []
+        last_resort: list[Backend] = []
+        for b in rows:
+            if (b.health.status == "online" and b.health.models) or self.is_healthy(b):
+                up.append(b)
+            elif not self._stopped_blind(b):
+                last_resort.append(b)
+        return up, last_resort
+
     def _collect_literal_and_overflow(
         self,
         model: str,
@@ -715,7 +760,11 @@ class RouterPool:
         exact_model_only: bool = False,
         extra_candidates: list[Backend] | None = None,
     ) -> tuple[list[Backend], list[Backend]]:
-        """Return (literal, pool-overflow-only) tiers without probing twice."""
+        """Return (literal, pool-overflow-only) tiers without probing twice.
+
+        Running backends only. With none, ``backends_for_model`` decides what
+        is worth a last try.
+        """
         resolver = self.resolver
         pool_literal = self._pool_literal(model, exact_model_only=exact_model_only)
         searchable = (
@@ -733,6 +782,8 @@ class RouterPool:
             models = b.health.models
             if not models and self.is_healthy(b):
                 models = b.health.models
+            if not models and b.offline_models:
+                continue
             if exact_model_only:
                 if resolver.serves(
                     model,
@@ -762,18 +813,7 @@ class RouterPool:
         literal_ids = {b.id for b in literal}
         overflow = [b for b in overflow if b.id not in literal_ids]
 
-        def _healthy(rows: list[Backend]) -> list[Backend]:
-            if not rows:
-                return []
-            ok: list[Backend] = []
-            for b in rows:
-                if b.health.status == "online" and b.health.models:
-                    ok.append(b)
-                elif self.is_healthy(b):
-                    ok.append(b)
-            return ok or rows
-
-        return _healthy(literal), _healthy(overflow)
+        return self._split_by_health(literal)[0], self._split_by_health(overflow)[0]
 
     def _collect_model_backends(
         self,
@@ -783,47 +823,47 @@ class RouterPool:
         local_only: bool = False,
         exact_model_only: bool = False,
         extra_candidates: list[Backend] | None = None,
-    ) -> list[Backend]:
-        """One phase of request-aware pool candidacy (alias-only or +overflow)."""
+    ) -> tuple[list[Backend], list[Backend]]:
+        """One phase of request-aware pool candidacy (alias-only or +overflow),
+        as ``(up, last_resort)``."""
         resolver = self.resolver
         pool_literal = self._pool_literal(model, exact_model_only=exact_model_only)
         searchable = (
             [*self._backends, *extra_candidates] if extra_candidates else self._backends
         )
 
-        def collect(*, allow_overflow: bool) -> list[Backend]:
-            out: list[Backend] = []
-            for b in searchable:
-                if not b.enabled:
-                    continue
-                if not b.local and not self.allow_remote:
-                    continue
-                if local_only and not b.local:
-                    continue
+        matched: list[Backend] = []
+        reported_stopped: list[Backend] = []
+        group_overflow = allow_pool_overflow and not exact_model_only
+        for b in searchable:
+            if not b.enabled:
+                continue
+            if not b.local and not self.allow_remote:
+                continue
+            if local_only and not b.local:
+                continue
+            models = b.health.models
+            if not models and self.is_healthy(b):
                 models = b.health.models
-                if not models and self.is_healthy(b):
-                    models = b.health.models
-                group_overflow = allow_overflow and not exact_model_only
-                if resolver.serves(
+
+            def serves(catalog: list[str], backend: Backend = b) -> bool:
+                return resolver.serves(
                     model,
-                    b,
-                    served=models,
+                    backend,
+                    served=catalog,
                     allow_group_overflow=group_overflow,
                     pool_literal=pool_literal,
-                ):
-                    out.append(b)
-            return out
+                )
 
-        candidates = collect(allow_overflow=allow_pool_overflow)
-        if not candidates:
-            return []
-        ok: list[Backend] = []
-        for b in candidates:
-            if b.health.status == "online" and b.health.models:
-                ok.append(b)
-            elif self.is_healthy(b):
-                ok.append(b)
-        return ok or candidates
+            if not b.offline_models:
+                if serves(models):
+                    matched.append(b)
+            elif models and serves(models):
+                matched.append(b)
+            elif serves(b.offline_models):
+                reported_stopped.append(b)
+        up, last_resort = self._split_by_health(matched)
+        return up, last_resort + reported_stopped
 
     def backends_for_model(
         self,
@@ -851,29 +891,54 @@ class RouterPool:
             exact_model_only=exact_model_only,
             extra_candidates=extra_candidates,
         )
-        literal = self._collect_model_backends(
-            model, allow_pool_overflow=False, **collect_kw
-        )
-        if literal:
-            return literal
-        overflow = self._collect_model_backends(
-            model, allow_pool_overflow=True, **collect_kw
-        )
-        if overflow:
-            return overflow
-        # Catalogs may be stale (model pulled moments ago) — refresh once and
-        # rematch instead of spraying every backend.
-        for b in self._backends:
-            if b.enabled and b.local:
-                self.is_healthy(b, force_refresh=True)
-        literal = self._collect_model_backends(
-            model, allow_pool_overflow=False, **collect_kw
-        )
-        if literal:
-            return literal
-        return self._collect_model_backends(
-            model, allow_pool_overflow=True, **collect_kw
-        )
+
+        def match() -> tuple[list[Backend], list[Backend]]:
+            # A running pool member beats a stopped engine that lists the
+            # requested name: covering for it is what the pool is for.
+            literal, literal_rest = self._collect_model_backends(
+                model, allow_pool_overflow=False, **collect_kw
+            )
+            if literal:
+                return literal, []
+            overflow, overflow_rest = self._collect_model_backends(
+                model, allow_pool_overflow=True, **collect_kw
+            )
+            return overflow, literal_rest or overflow_rest
+
+        up, last_resort = match()
+        if up:
+            return up
+        if last_resort:
+            # An engine that started since its last check must not wait for
+            # the background refresh while requests go to a stopped one.
+            if not self._recheck_stopped():
+                return last_resort
+        else:
+            # Catalogs may be stale (model pulled moments ago) — refresh once
+            # and rematch instead of spraying every backend.
+            for b in self._backends:
+                if b.enabled and b.local:
+                    self.is_healthy(b, force_refresh=True)
+        up, last_resort = match()
+        return up or last_resort
+
+    def _recheck_stopped(self) -> bool:
+        """Probe local engines that refused their last connection; True when
+        one now answers. A refusal costs about a millisecond, and
+        ``STOPPED_RECHECK_S`` bounds how often an outage pays it."""
+        now = time.monotonic()
+        started = False
+        for b in list(self._backends):
+            cached = self._health_cache.get(b.cache_key())
+            if (
+                b.enabled
+                and b.local
+                and cached is not None
+                and cached.refused
+                and now - cached.last_check >= STOPPED_RECHECK_S
+            ):
+                started = self.is_healthy(b, force_refresh=True) or started
+        return started
 
     def select_backend(
         self,
