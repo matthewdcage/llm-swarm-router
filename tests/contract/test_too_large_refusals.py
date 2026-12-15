@@ -143,3 +143,42 @@ def test_a_refusal_is_not_a_fault() -> None:
         [row] = [b for b in env.service.pool.backends if "alpha" in b.base_url]
         assert env.service.pool.cached_online(row)
         assert _ask(env, "chat_ns", 50) == (200, ["alpha"])
+
+
+# ------------------------------------------------ the caller's own limits hold
+
+
+def _send(env: Any, headers: dict[str, str]) -> tuple[int, list[str]]:
+    before = len(env.farm.inference_calls())
+    messages = [{"role": "user", "content": "word " * 4000}]
+    body = {"model": CHAT, "messages": messages}
+    result = env.drive({"path": "chat_ns", "body": body, "headers": headers})
+    return result.status, [c["backend"] for c in env.farm.inference_calls()[before:]]
+
+
+def test_a_pin_is_not_overridden_by_a_remembered_size() -> None:
+    """The caller named the machine; a guess about its memory must not."""
+    with _mesh([http(400, message=MEMORY), ok()], [ok()]) as env:
+        assert _ask(env, "chat_ns", 4000) == (200, ["a-lan", "b-lan"])
+        assert _ask(env, "chat_ns", 4000) == (200, ["b-lan"])
+        pin = {"x-netllm-backend": "peer:mac-a"}
+        assert _send(env, pin) == (200, ["a-lan"])
+
+
+def test_local_only_never_leaves_the_machine_after_a_refusal() -> None:
+    with _mesh([ok()], [ok()]) as env:
+        local = env.farm.add_backend(
+            "here", models=[CHAT], script=[http(400, message=MEMORY)]
+        )
+        row = Backend(
+            id="here",
+            base_url=local.base_url,
+            provider="omlx",
+            health=BackendHealth(models=[CHAT], status="online"),
+        )
+        scan = env.service._local_scan_cache or []
+        env.service._local_scan_cache = [*scan, row]
+        env.service._local_scan_at = float("inf")
+        only = {"x-netllm-local-only": "1"}
+        for _ in range(2):  # the second time, the size is remembered
+            assert _send(env, only) == (400, ["here"])
