@@ -389,9 +389,12 @@ class OpenAIDialectAdapter(BaseAdapter):
 
         ``data: [DONE]`` is what an OpenAI client waits for; omitting it
         leaves the client hanging on a socket that is already closed.
+
+        An engine that reported its own error body gets it passed on intact.
         """
+        error = getattr(exc, "error_body", None) or {"message": str(exc)}
         return (
-            "data: " + json.dumps({"error": {"message": str(exc)}}) + "\n\n",
+            "data: " + json.dumps({"error": error}) + "\n\n",
             "data: [DONE]\n\n",
         )
 

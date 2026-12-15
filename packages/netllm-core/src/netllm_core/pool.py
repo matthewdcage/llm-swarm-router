@@ -85,6 +85,7 @@ _CAPACITY_STATUS = {409, 429, 503, 507}
 # only visible in the message body — match known capacity markers too.
 _CAPACITY_MARKERS = (
     "prefill_memory_exceeded",
+    "memory limit exceeded",
     "memory pressure",
     "is busy",
     "rate limit",
