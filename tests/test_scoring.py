@@ -7,12 +7,13 @@ suite (test_pool, test_routing_*, contract vectors) staying green unchanged.
 
 from __future__ import annotations
 
+import json
 from unittest.mock import patch
 
 import pytest
 from netllm_core.model_state import ModelState
 from netllm_core.models import Backend, BackendHealth, ModelPool, RoutingConfig
-from netllm_core.pool import RouterPool
+from netllm_core.pool import DECISION_HISTORY, RouterPool
 from netllm_core.routing_policy import resolve_routing
 from netllm_core.scoring import (
     COLD_LOAD_PRIOR_S,
@@ -427,3 +428,100 @@ def test_fit_tolerance_keeps_a_borderline_node() -> None:
     other = ScoreCandidate(backend=_b("p"))
     assert [c.backend.id for c in filter_fit([cand, other], near)] == ["o", "p"]
     assert [c.backend.id for c in filter_fit([cand, other], far)] == ["p"]
+
+
+# ------------------------------------------------ live burst, 15 Dec 15:50
+
+
+def _burst_pool(*, mbp_listed: bool) -> RouterPool:
+    """The gateway's own rows for both Macs, as read at 15:55."""
+    common = {"engine": "omlx", "loaded": True, "context_len": None}
+    mini = ModelState(
+        backend_id="peer:mini",
+        model="m",
+        prefill_tps=513.0,
+        decode_tps=97.4,
+        parallel_eff=1.5,
+        prompt_overhead=167,
+        prompt_overhead_uncached=8,
+        samples=451,
+        **common,
+    )
+    mbp = ModelState(
+        backend_id="peer:mbp",
+        model="m",
+        prefill_tps=1134.0,
+        decode_tps=138.8,
+        load_s=9.4,
+        parallel_eff=1.8,
+        prompt_overhead=9652,
+        prompt_overhead_uncached=1460,
+        samples=225,
+        **common,
+    )
+    pool = RouterPool()
+    pool.scoring = "eta"
+    pool.set_backends(
+        [
+            Backend(
+                id=s.backend_id,
+                base_url=f"http://{s.backend_id[5:]}/v1",
+                local=False,
+                max_concurrency=8,
+                health=BackendHealth(models=["m"], status="online"),
+            )
+            for s in (mini, mbp)
+        ]
+    )
+    pool.is_healthy = lambda b, force_refresh=False: True  # type: ignore[method-assign]
+    for s in (mini, mbp):
+        s.source = "peer+passive"
+        pool.model_state.upsert(s)
+    if not mbp_listed:
+        pool.model_state.set_peer_rows("peer:mbp", [])
+    return pool
+
+
+def _send(pool: RouterPool, n: int) -> list[str]:
+    est = RequestEstimate(prompt_tokens=24, max_tokens=200)
+    picks = []
+    for _ in range(n):
+        b = pool.select_backend("m", "least_load", scoring="eta", estimate=est)
+        assert b is not None
+        pool.acquire(b)
+        picks.append(b.id)
+    return picks
+
+
+def test_live_burst_avoids_the_machine_that_unloaded_its_model() -> None:
+    """Eight short jobs; the MacBook had unloaded the model 18 minutes
+    earlier and stopped listing it. Two went there anyway and took about
+    30 s each, against 9 s on the mini."""
+    assert set(_send(_burst_pool(mbp_listed=False), 8)) == {"peer:mini"}
+    # Loaded on both, the same burst is shared.
+    assert set(_send(_burst_pool(mbp_listed=True), 8)) == {"peer:mini", "peer:mbp"}
+
+
+def test_own_finished_requests_are_not_a_queue() -> None:
+    """The engine queue is a snapshot: one of ours can be gone already."""
+    pool = _burst_pool(mbp_listed=True)
+    [first] = _send(pool, 1)
+    row = pool.model_state.get(first, "m")
+    assert row is not None
+    row.queue_running = 1  # the heartbeat caught our request running
+    backend = pool.backend_by_id(first)
+    assert backend is not None
+    pool.release(backend)
+    assert _send(pool, 1) == [first]
+    assert pool.eta_history[-1]["inputs"][first]["ahead"] == 0
+
+
+def test_decision_history_records_what_was_believed() -> None:
+    pool = _burst_pool(mbp_listed=False)
+    _send(pool, DECISION_HISTORY + 5)
+    assert len(pool.eta_history) == DECISION_HISTORY
+    last = pool.eta_history[-1]
+    assert last["backend_id"] == "peer:mini" and last["prompt_tokens"] == 24
+    assert last["inputs"]["peer:mbp"]["loaded"] is False
+    assert last["inputs"]["peer:mbp"]["load_s"] == 9.4
+    json.dumps(list(pool.eta_history))
