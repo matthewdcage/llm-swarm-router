@@ -26,6 +26,10 @@ normalization). Contract tests: `tests/test_openai_upstream_contract.py`,
   `top_k`, `min_p` where they expect them). The typed-param sets are
   drift-checked against the pinned SDK in `tests/test_sdk_param_drift.py`.
 
+- **In-stream errors** (`wire.py`): a `data: {"error": …}` payload inside a 200
+  stream raises `OpenAIUpstreamError` (with the engine's `error_body`), never an
+  ordinary chunk. Yielding it would book the failed attempt as a success.
+
 ## Work Guidance
 
 - Keep surface minimal — expose what `netllm-core` and `netllm-agent` need

@@ -514,3 +514,41 @@ def test_recorder_threads_usage_into_model_state_and_session(tmp_path: Path) -> 
     assert row.ttft_ms == pytest.approx(6670.0)
     assert row.prompt_overhead == 9663 - EST
     assert pool._measured_session_prefix("conv", MBP) == 9663  # noqa: SLF001
+
+
+# ------------------------------------------------- waiting is not loading
+
+
+def test_engine_that_times_itself_but_reports_no_load_did_not_load() -> None:
+    """Live Mac mini: 27.8 s to the first token of a 127k prompt, on a model
+    that was loaded. oMLX leaves ``model_load_duration`` out at 1 s or less."""
+    store = ModelStateStore()
+    usage = _omlx_usage(127085, 123546, load=None, ttft=27.79, gen_tps=60.0)
+    st = _observe(store, MINI, usage, wall_ttft=27.9, latency=30.0)
+    assert st.load_s is None
+    assert st.ttft_ms == pytest.approx(27790.0)
+
+
+def test_mac_mini_history_ends_near_its_real_load_time() -> None:
+    """Four real loads, plus one 261 s queue wait on a stream that was then
+    aborted and so carried no usage. That row used to end at 44.0 s."""
+    store = ModelStateStore()
+    for load in (8.3, 10.3, 7.4):
+        _observe(
+            store, MINI, _omlx_usage(3320, 3316, load=load, ttft=0.2, gen_tps=59.0)
+        )
+    before = store.get(MINI, M)
+    assert before is not None
+    learned, ttft_ms = before.load_s, before.ttft_ms
+    st = store.observe(MINI, M, latency_s=372.0, ttft_s=261.2, engine="omlx")
+    assert st.load_s == learned
+    assert st.ttft_ms == ttft_ms
+    _observe(store, MINI, _omlx_usage(3320, 4, load=9.9, ttft=0.2, gen_tps=59.0))
+    assert 7.4 <= (st.load_s or 0) <= 10.3
+
+
+def test_other_engines_still_get_the_guess() -> None:
+    """Ollama and LM Studio report nothing: TTFT is all there is to go on."""
+    store = ModelStateStore()
+    st = store.observe("ollama", M, latency_s=17.0, ttft_s=16.3, prompt_tokens=40)
+    assert st.load_s is not None and st.load_s > 15.0
