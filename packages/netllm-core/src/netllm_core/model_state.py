@@ -94,6 +94,11 @@ PREFILL_SAMPLE_MIN_TOKENS = 256
 # An engine-reported load shorter than this is not a load worth a cold
 # penalty (some engines report a few ms for "already resident").
 _REPORTED_LOAD_MIN_S = 0.5
+# Engines that report every real load themselves. A slow first token from one
+# of these is never guessed to be a load. Live: 261 s spent queueing behind
+# another prompt was learned as load time and left a Mac mini that loads in
+# 7-10 s with load_s = 44.
+_LOAD_REPORTING_ENGINES = frozenset({"omlx"})
 # Hidden prompt overhead (engine prompt_tokens minus the router's estimate)
 # is learned only while the estimate is at most this large: past it, the
 # chars/4 estimator's own error (±15 %) is as large as a typical hidden
@@ -433,13 +438,22 @@ class ModelStateStore:
             )
             uncached_prompt = prompt_total - (cached or 0)
 
-            if usage.load_s is not None:
+            if usage.load_s is not None or usage.ttft_s is not None:
                 # Exact: the engine says whether (and how long) it loaded.
-                loaded_s = usage.load_s
+                # One that times its own first token but mentions no load
+                # did not load: oMLX leaves the field out at 1 s or less.
+                loaded_s = usage.load_s or 0.0
                 load_s = loaded_s if loaded_s >= _REPORTED_LOAD_MIN_S else None
                 first_token_s = usage.ttft_s
                 if first_token_s is None and ttft_s is not None:
                     first_token_s = max(0.0, ttft_s - loaded_s)
+                usable = True
+            elif state.engine in _LOAD_REPORTING_ENGINES:
+                # It would have reported a load, so this response is missing
+                # its timings (an aborted stream). The wait could be queueing
+                # or prefill: it says nothing, least of all "a load".
+                loaded_s = 0.0
+                load_s = first_token_s = None
                 usable = True
             else:
                 loaded_s = 0.0
