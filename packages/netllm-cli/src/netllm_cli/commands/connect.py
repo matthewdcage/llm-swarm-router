@@ -162,6 +162,8 @@ def _guides(
                 "key. Merge it, do not replace the file.",
                 "Entries under providers.netllm.models still set context size, "
                 "image input and thinking levels for models the router lists.",
+                "Good default: netllm/auto, which falls back to a running model "
+                "(set it in ~/.pi/agent/settings.json, see the guide).",
                 "Verify: pi --list-models netllm",
                 "Full guide: docs/pi-agent-integration.md",
             ),

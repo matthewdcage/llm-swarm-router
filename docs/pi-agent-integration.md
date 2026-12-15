@@ -18,11 +18,25 @@ On a machine without netllm, copy [netllm.js](../packages/netllm-cli/src/netllm_
 
 Copy the file again after upgrading netllm to pick up changes to the extension.
 
-## Check your default model first
+## Make `netllm/auto` the default
 
-Pi's saved default (`defaultModel` in `~/.pi/agent/settings.json`) must be a model the router lists. If it is not, Pi starts on another provider's model, which can be a **cloud** one if Pi has a key for it. Pick a default that stays served, such as one on an always-on machine.
+`netllm/auto` picks a real model for you, and Pi's footer shows which one answered. Set it in `~/.pi/agent/settings.json`, with the models you prefer in order:
 
-This also applies to a name that only worked because the router substituted another model for it (a model pool). The router still answers that name, but it is not in `/v1/models`, so Pi no longer lists it.
+```json
+{
+  "defaultProvider": "netllm",
+  "defaultModel": "auto",
+  "netllmAuto": ["<model id from ./netllm models>"]
+}
+```
+
+1. A session starts on the first `netllmAuto` model the router lists.
+2. Otherwise it uses what is running on the router's machine, then what is running on another node. Without `netllmAuto`, this comes first.
+3. It stays on that model, so the engine does not have to read the whole conversation again. It moves on only when a request fails or the router stops listing the model. A new session starts from step 1.
+
+`auto` only ever picks `netllm` models. If none can answer, you get an error.
+
+**A normal model as the default is riskier.** If the router does not list it when Pi starts, Pi switches to another provider, which can be a **cloud** one if Pi has a key for it. This includes names the router answers through a model pool but does not list.
 
 ## What you get
 
@@ -74,7 +88,7 @@ Describe a model under `providers.netllm.models`. The provider must also have `"
 
 ## Requirements
 
-Refreshing needs Pi 0.80.8 or newer. The extension was tested on Pi 1.10.0.
+Refreshing needs Pi 0.80.8 or newer, and `netllm/auto` needs 0.99.0. The extension was tested on Pi 1.10.0.
 
 ## Troubleshooting
 
@@ -82,7 +96,8 @@ Refreshing needs Pi 0.80.8 or newer. The extension was tested on Pi 1.10.0.
 |---------|-----|
 | A model is missing | `./netllm models` shows its capability. Only `chat` models are listed in Pi |
 | `Could not refresh netllm` | `./netllm doctor`, then check `baseUrl` in `~/.pi/agent/models.json` |
-| Your default model is gone at startup | The router does not list it now, so Pi starts on another model, possibly a cloud one. See [Check your default model first](#check-your-default-model-first) |
+| Your default model is gone at startup | The router does not list it now, so Pi starts on another model, possibly a cloud one. [Use `netllm/auto`](#make-netllmauto-the-default) |
+| `netllm/auto` says nothing is running | Start a model, or add one to `netllmAuto`. `auto` does not load a model you have not named |
 | `no "api" specified` | Add `"api": "openai-completions"` to the `netllm` block in `~/.pi/agent/models.json` |
 | The list differs from `pi --list-models netllm` in a clean config | Another extension in `~/.pi/agent/extensions/` also registers `netllm`. Keep one |
 | `PI_OFFLINE` is set | Pi does no refreshes, so the last known list is used |
