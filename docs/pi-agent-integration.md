@@ -18,6 +18,12 @@ On a machine without netllm, copy [netllm.js](../packages/netllm-cli/src/netllm_
 
 Copy the file again after upgrading netllm to pick up changes to the extension.
 
+## Check your default model first
+
+Pi's saved default (`defaultModel` in `~/.pi/agent/settings.json`) must be a model the router lists. If it is not, Pi starts on another provider's model, which can be a **cloud** one if Pi has a key for it. Pick a default that stays served, such as one on an always-on machine.
+
+This also applies to a name that only worked because the router substituted another model for it (a model pool). The router still answers that name, but it is not in `/v1/models`, so Pi no longer lists it.
+
 ## What you get
 
 - **Chat models only.** Embedding, audio, rerank and converter models are left out, using the `capability` field in `/v1/models`.
@@ -76,7 +82,7 @@ Refreshing needs Pi 0.80.8 or newer. The extension was tested on Pi 1.10.0.
 |---------|-----|
 | A model is missing | `./netllm models` shows its capability. Only `chat` models are listed in Pi |
 | `Could not refresh netllm` | `./netllm doctor`, then check `baseUrl` in `~/.pi/agent/models.json` |
-| Your default model is gone at startup | The router is not serving it now. Pi picks another model until it is back |
+| Your default model is gone at startup | The router does not list it now, so Pi starts on another model, possibly a cloud one. See [Check your default model first](#check-your-default-model-first) |
 | `no "api" specified` | Add `"api": "openai-completions"` to the `netllm` block in `~/.pi/agent/models.json` |
 | The list differs from `pi --list-models netllm` in a clean config | Another extension in `~/.pi/agent/extensions/` also registers `netllm`. Keep one |
 | `PI_OFFLINE` is set | Pi does no refreshes, so the last known list is used |
