@@ -26,7 +26,7 @@ from netllm_core.mesh_capacity import (
     select_mesh_spillover,
 )
 from netllm_core.model_resolution import ModelResolver
-from netllm_core.model_state import ModelStateStore
+from netllm_core.model_state import PEER_REPORT_LAG_S, ModelStateStore
 from netllm_core.models import (
     AgentRole,
     Backend,
@@ -40,6 +40,7 @@ from netllm_core.scoring import (
     STICKY_SLACK_S,
     RequestEstimate,
     ScoreCandidate,
+    decision_inputs,
     filter_fit,
     score_candidates,
     sticky_eligible,
@@ -51,10 +52,8 @@ logger = logging.getLogger(__name__)
 CLOUD_IDLE_PROBE_S = 900.0
 # Session keys remembered for cache-warm affinity (LRU).
 SESSION_SERVED_MAX = 4096
-# A peer's heartbeat-reported load is a snapshot up to a heartbeat interval
-# (10 s default) old, re-applied on every refresh until the next one. Our
-# own requests that finished within this window may still be in it.
-PEER_REPORT_LAG_S = 15.0
+# Routing decisions kept for "why did it go there?" (model-state?decisions=N).
+DECISION_HISTORY = 200
 # acquire/release checkpoints kept per backend for mean_concurrency.
 CONCURRENCY_HISTORY = 512
 
@@ -91,6 +90,7 @@ _CAPACITY_STATUS = {409, 429, 503, 507}
 # only visible in the message body — match known capacity markers too.
 _CAPACITY_MARKERS = (
     "prefill_memory_exceeded",
+    "memory limit exceeded",
     "memory pressure",
     "is busy",
     "rate limit",
@@ -167,6 +167,9 @@ class RouterPool:
         self.scoring = "legacy"
         self.eta_decisions = 0
         self.last_eta_decision: dict[str, Any] | None = None
+        # The latest decisions with the values they were scored on. Only
+        # sizes and rates: never prompt text or session keys.
+        self.eta_history: deque[dict[str, Any]] = deque(maxlen=DECISION_HISTORY)
         # Item 3: ETA picks that kept a conversation's sticky node vs. ones
         # that yielded because it was much slower (full nodes are filtered
         # out by the caps before scoring and never count as either).
@@ -194,9 +197,9 @@ class RouterPool:
         # that count double-counted and went stale between heartbeats (live:
         # a 6-way burst integrated to 18 and learned parallel_eff 10.9).
         self._own_in_flight: dict[str, int] = {}
-        # When our forwarded requests to each peer (by base_url) finished,
-        # to discount them from a lagging heartbeat report.
-        self._own_peer_done: dict[str, deque[float]] = {}
+        # When our requests to each backend (by base_url) finished, to
+        # discount them from a lagging heartbeat or engine-queue report.
+        self._own_done: dict[str, deque[float]] = {}
         # Session key -> backend this router last routed it to (LRU). Where
         # the conversation's prefix cache actually is; selection may run in
         # a worker thread, hence the lock.
@@ -379,14 +382,17 @@ class RouterPool:
         hops. (May briefly under-count others' load; never shows our own
         finished work as a queue, which stacked bursts on the other peer.)"""
         live = self._own_peer_hops.get(base_url, 0)
-        done = self._own_peer_done.get(base_url)
-        recent = 0
-        if done:
-            horizon = time.monotonic() - PEER_REPORT_LAG_S
-            while done and done[0] < horizon:
-                done.popleft()
-            recent = len(done)
-        return max(live, reported - recent)
+        return max(live, reported - self._recently_finished(base_url))
+
+    def _recently_finished(self, base_url: str) -> int:
+        """Our own requests there that a load report may still be counting."""
+        done = self._own_done.get(base_url)
+        if not done:
+            return 0
+        horizon = time.monotonic() - PEER_REPORT_LAG_S
+        # Not pruned here: selection can run in a worker thread while the
+        # event loop appends.
+        return sum(1 for t in tuple(done) if t >= horizon)
 
     def _rebuilt_row(self, backend: Backend) -> Backend | None:
         """The pool's current row for ``backend`` when it is a different
@@ -425,10 +431,10 @@ class RouterPool:
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = max(0, hops.get(backend.base_url, 0) - 1)
-            done = self._own_peer_done.get(backend.base_url)
-            if done is None:
-                done = self._own_peer_done[backend.base_url] = deque(maxlen=4096)
-            done.append(time.monotonic())
+        done = self._own_done.get(backend.base_url)
+        if done is None:
+            done = self._own_done[backend.base_url] = deque(maxlen=256)
+        done.append(time.monotonic())
 
     def _conc_tick(self, backend_id: str, in_flight: int, now: float) -> None:
         hist = self._conc.get(backend_id)
@@ -1200,6 +1206,7 @@ class RouterPool:
                     states=rows,
                     rtt_ms=store.rtt_ms.get(b.id, 0.0),
                     substitute=b.id in substitute_ids,
+                    own_finished=self._recently_finished(b.base_url),
                 )
             )
         return out
@@ -1286,6 +1293,15 @@ class RouterPool:
             "sticky": sticky_id,
             "candidates": {s.backend.id: round(s.eta_s, 3) for s in scored},
         }
+        self.eta_history.append(
+            {
+                **self.last_eta_decision,
+                "at_epoch_s": round(time.time(), 3),
+                "prompt_tokens": estimate.prompt_tokens,
+                "max_tokens": estimate.max_tokens,
+                "inputs": {c.backend.id: decision_inputs(c) for c in inputs},
+            }
+        )
         return pick.backend
 
     def _session_served_by(self, key: str) -> str | None:

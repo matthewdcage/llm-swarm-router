@@ -94,4 +94,6 @@ def httpx_timeout(connect: float, read: float) -> Any:
 
 def _wrap(exc: Exception) -> OpenAIUpstreamError:
     status = getattr(exc, "status_code", None)
-    return OpenAIUpstreamError(str(exc), status_code=status)
+    return OpenAIUpstreamError(
+        str(exc), status_code=status, error_body=getattr(exc, "error_body", None)
+    )

@@ -30,11 +30,12 @@ chat" was the shape of the original defect.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
 from drivers import contract_environment
-from farm import midstream_drop, ok, ok_stream
+from farm import error_frame, midstream_drop, ok, ok_stream
 from netllm_agent.service.engine import StreamSession, open_stream
 from netllm_agent.service.surfaces import ChatAdapter, MessagesAdapter
 from netllm_agent.taxonomy import Surface
@@ -252,6 +253,83 @@ def test_pre_first_byte_failure_does_retry() -> None:
         assert [c["backend"] for c in env.farm.inference_calls()] == ["alpha", "beta"]
         assert not any("error" in frame for frame in result.frames or [])
         _assert_balanced(env.service, "chat-s")
+
+
+# ---------------------------------------------------------------------------
+# In-band failure: an error frame inside a 200 stream
+# ---------------------------------------------------------------------------
+
+# Both bodies as oMLX 0.4 sends them (``server._with_sse_keepalive``): the
+# process-memory abort has no code, the prefill guard has one.
+OMLX_ABORT = {
+    "message": (
+        "Request aborted: process memory limit exceeded (usage 33.9 GB, "
+        "abort threshold (hard watermark) 33.8 GB, dynamic ceiling 33.8 GB)."
+    ),
+    "type": "server_error",
+}
+OMLX_PREFILL = {
+    "message": "oMLX prefill memory guard rejected this prompt: too large",
+    "type": "invalid_request_error",
+    "code": "prefill_memory_exceeded",
+}
+
+
+@pytest.mark.parametrize("error", [OMLX_ABORT, OMLX_PREFILL], ids=["abort", "prefill"])
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("chat_s", {"model": CHAT, "messages": USER}),
+        ("messages_s", {"model": CHAT, "messages": USER, "max_tokens": 16}),
+    ],
+    ids=["chat-s", "messages-s-translated"],
+)
+def test_error_frame_is_a_failure_not_a_success(
+    path: str, body: dict[str, Any], error: dict[str, Any]
+) -> None:
+    """The engine answered 200 and then said it failed.
+
+    It used to be booked as a success at ``[DONE]``: the machine looked
+    healthy, and the wait was learned as model load time.
+    """
+    scenario = _chat_scenario([error_frame(1, error)], [ok_stream()])
+    with contract_environment(scenario) as env:
+        result = env.drive({"path": path, "body": body})
+        pool = env.service.pool
+        alpha = next(b for b in pool.backends if "alpha" in b.base_url)
+        assert result.status == 200
+        assert [c["backend"] for c in env.farm.inference_calls()] == ["alpha"]
+        assert error["message"] in str(result.frames)
+        assert pool.routed_counts.get(alpha.id, 0) == 0
+        assert pool.model_state.get(alpha.id, CHAT) is None
+        # Full right now, not broken: it must stay in rotation.
+        assert pool.capacity_rejections[alpha.id] == 1
+        assert pool.is_healthy(alpha)
+        _assert_balanced(env.service, path)
+
+
+def test_error_frame_keeps_the_engines_own_error_body() -> None:
+    """``type`` and ``code`` survive, so clients and the next agent can read them."""
+    scenario = _chat_scenario([error_frame(1, OMLX_PREFILL)])
+    with contract_environment(scenario) as env:
+        result = env.drive(
+            {"path": "chat_s", "body": {"model": CHAT, "messages": USER}}
+        )
+        frames = [f for f in result.frames or [] if "error" in f]
+        assert len(frames) == 1
+        assert f"data: {json.dumps({'error': OMLX_PREFILL})}" in str(frames[0])
+
+
+def test_error_frame_before_any_token_fails_over() -> None:
+    """Nothing reached the client yet, so the next machine answers."""
+    scenario = _chat_scenario([error_frame(0, OMLX_ABORT)], [ok_stream()])
+    with contract_environment(scenario) as env:
+        result = env.drive(
+            {"path": "chat_s", "body": {"model": CHAT, "messages": USER}}
+        )
+        assert result.status == 200
+        assert [c["backend"] for c in env.farm.inference_calls()] == ["alpha", "beta"]
+        assert not any("error" in frame for frame in result.frames or [])
 
 
 # ---------------------------------------------------------------------------

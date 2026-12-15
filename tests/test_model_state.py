@@ -8,6 +8,8 @@ a newer peer's ``rows: []`` is an authoritative "nothing installed".
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from netllm_core.model_state import (
     MAX_MODEL_STATE_ROWS,
@@ -184,7 +186,43 @@ def test_set_peer_rows_keeps_passive_fallback() -> None:
         completion_tokens=50,
     )
     store.set_peer_rows("peer:p", [])
-    assert store.get("peer:p", "q") is not None
+    row = store.get("peer:p", "q")
+    assert row is not None
+    assert row.loaded is True, "engine unknown: a missing row proves nothing"
+
+
+def _served_peer_row(store: ModelStateStore, monkeypatch, age_s: float) -> ModelState:
+    report = ModelState(backend_id="omlx", model="q", engine="omlx", loaded=True)
+    store.set_peer_rows("peer:p", [report])
+    row = store.observe(
+        "peer:p", "q", latency_s=2.0, prompt_tokens=100, completion_tokens=80
+    )
+    now = time.monotonic() + age_s
+    monkeypatch.setattr("netllm_core.model_state.time.monotonic", lambda: now)
+    return row
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["says-unloaded", "unlisted"])
+def test_peer_unload_is_believed(monkeypatch, explicit: bool) -> None:
+    store = ModelStateStore()
+    row = _served_peer_row(store, monkeypatch, age_s=60)
+    assert row.loaded is True
+    gone = ModelState(backend_id="omlx", model="q", engine="omlx", loaded=False)
+    store.set_peer_rows("peer:p", [gone] if explicit else [])
+    assert row.loaded is False
+    assert row.samples == 1, "what we measured stays"
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["says-unloaded", "unlisted"])
+def test_report_older_than_our_own_answer_does_not_unload(
+    monkeypatch, explicit: bool
+) -> None:
+    """Our request loaded the model; the heartbeat was sent before that."""
+    store = ModelStateStore()
+    row = _served_peer_row(store, monkeypatch, age_s=3)
+    gone = ModelState(backend_id="omlx", model="q", engine="omlx", loaded=False)
+    store.set_peer_rows("peer:p", [gone] if explicit else [])
+    assert row.loaded is True
 
 
 # ------------------------------------------------------------------- wire
@@ -345,6 +383,10 @@ def test_model_state_route_lists_local_and_peer_rows() -> None:
     scopes = {(r["backend_id"], r["scope"]) for r in body["rows"]}
     assert ("omlx", "local") in scopes and ("peer:p", "remote") in scopes
     assert body["rtt_ms"]["peer:p"] == 3.0
+    assert "eta_decisions" not in body
+    service.pool.eta_history.extend([{"n": 1}, {"n": 2}, {"n": 3}])
+    body = TestClient(app).get("/netllm/v1/model-state?decisions=2").json()
+    assert body["eta_decisions"] == [{"n": 2}, {"n": 3}]
 
 
 def test_cli_model_state_table_renders() -> None:
