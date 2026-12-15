@@ -6,6 +6,9 @@ import SwiftUI
 @Observable
 final class SettingsViewModel {
     var document = NetllmConfigDocument()
+    /// `document` as last loaded or saved: the merge base that tells the
+    /// user's unsaved edits apart from changes on disk (ConfigDraftMerge).
+    @ObservationIgnored private var loadedDocument = NetllmConfigDocument()
     /// Form shape for schema-driven sections (`ui` — see
     /// docs/config-schema-rewrite-plan.md §5 phase 4). nil until the
     /// first successful `reloadAll()`; SchemaFormView call sites fall
@@ -130,6 +133,25 @@ final class SettingsViewModel {
             next.routing.backends[idx].api_key = ""
         }
         return next
+    }
+
+    /// True while the draft holds edits Save has not written yet.
+    var hasUnsavedEdits: Bool {
+        ConfigDraftMerge.differs(document, loadedDocument)
+            || requireClusterToken != !loadedDocument.swarm.string("cluster_token").isEmpty
+    }
+
+    /// Take in a freshly read config without losing unsaved edits. The only
+    /// way a reload may touch `document`; never assign it from disk directly.
+    func adoptLoadedDocument(_ loaded: NetllmConfigDocument) throws {
+        let disk = absorbLoadedDocument(loaded)
+        let tokenToggleUntouched =
+            requireClusterToken == !loadedDocument.swarm.string("cluster_token").isEmpty
+        document = try ConfigDraftMerge.merge(
+            base: loadedDocument, draft: document, disk: disk
+        )
+        loadedDocument = disk
+        if tokenToggleUntouched { syncRequireClusterTokenFromDocument() }
     }
 
     func discoveryServerRows() -> [(url: String, provider: String)] {
@@ -434,14 +456,17 @@ final class SettingsViewModel {
     func reloadAll() async {
         await runAction("Reloading…") {
             didAutoPeerScan = false
-            document = absorbLoadedDocument(try configStore.load())
+            try adoptLoadedDocument(try configStore.load())
             configSchema = try? configStore.loadSchema()
-            syncRequireClusterTokenFromDocument()
             MenubarAppModel.shared.updateUiSettings(document.ui)
             updateAgentURL()
             await refreshLiveData(forceStatusRefresh: true)
             scheduleAutoPeerScanIfNeeded()
-            setSuccess("Config and live status refreshed.")
+            setSuccess(
+                hasUnsavedEdits
+                    ? "Live status refreshed. Your unsaved edits are kept — press Save to apply them."
+                    : "Config and live status refreshed."
+            )
         }
     }
 
@@ -684,6 +709,7 @@ final class SettingsViewModel {
                 applyRequireClusterTokenOnSave()
                 applyDiscoveryCredentialsOnSave()
                 _ = try configStore.save(document)
+                loadedDocument = document
                 syncRequireClusterTokenFromDocument()
                 MenubarAppModel.shared.updateUiSettings(document.ui)
                 needsRestart = true
@@ -728,7 +754,7 @@ final class SettingsViewModel {
                     throw ActionError.unexpectedResponse("discover")
                 }
                 if saveURLs {
-                    document = absorbLoadedDocument(try configStore.load())
+                    try adoptLoadedDocument(try configStore.load())
                 }
                 discoverProviders = providers.map { row in
                     DiscoverProvider(
@@ -771,7 +797,7 @@ final class SettingsViewModel {
             lanPeers = result.peers
             let warnings = result.warnings
             if save {
-                document = absorbLoadedDocument(try configStore.load())
+                try adoptLoadedDocument(try configStore.load())
                 needsRestart = true
             }
             if showManualHints {
@@ -812,7 +838,7 @@ final class SettingsViewModel {
             )
         }
         if save {
-            document = absorbLoadedDocument(try configStore.load())
+            try adoptLoadedDocument(try configStore.load())
             needsRestart = true
         }
         if showManualHints {
@@ -885,7 +911,7 @@ final class SettingsViewModel {
         Task {
             await runAction("Enabling gateway role…") {
                 _ = try cli.run(["gateway"])
-                document = absorbLoadedDocument(try configStore.load())
+                try adoptLoadedDocument(try configStore.load())
                 needsRestart = true
                 setSuccess("Gateway role saved — restart agent to apply.")
             }
