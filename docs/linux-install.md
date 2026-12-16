@@ -40,6 +40,8 @@ Logs: `journalctl --user -u netllm -f` and `~/.local/state/netllm/logs/agent.log
 
 **Strata (optional local engine):** Linux defaults include discovery for [Strata](strata-integration.md) on port 8080 when `strata` is in `[discovery].providers`.
 
+**Basalt (optional local engine):** Linux-only discovery for [Basalt](basalt-integration.md) on port 8080 when `basalt` is in `[discovery].providers`.
+
 ## Source install (development)
 
 ```bash
