@@ -6,7 +6,7 @@ The policy is one function of two inputs:
 ``agent.keep_awake``      wanted
 ========================  ==========================================
 ``off``                   never
-``while_serving``         while at least one local backend is online
+``while_serving``         while at least one local backend is running
 ``always``                for as long as the agent runs
 ========================  ==========================================
 

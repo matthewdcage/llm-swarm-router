@@ -933,6 +933,60 @@ def test_serving_locally_ignores_peers_cloud_and_offline_rows() -> None:
     assert service.serving_locally() is True
 
 
+def test_busy_engine_that_misses_its_probe_still_counts_as_serving() -> None:
+    service, _ = _service()
+    service.pool.set_backends([_local("timeout")])
+    assert service.serving_locally() is True
+    service.pool.set_backends([_local("error")])
+    assert service.serving_locally() is False
+
+
+def test_toggle_keeps_file_edits_the_agent_has_not_loaded(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """macOS Settings saves to the file and waits for a restart. The toggle
+    must not write this process's older copy over that."""
+    from fastapi.testclient import TestClient
+    from netllm_agent.app import create_app
+    from netllm_agent.service import AgentService, core
+    from netllm_core.config import load_config, save_config
+
+    # No real sleep lock and no port scan on the machine running the tests.
+    backend = FakeBackend()
+    monkeypatch.setattr(
+        core,
+        "KeepAwakeManager",
+        lambda mode: KeepAwakeManager(
+            mode, backend_factory=lambda: backend, limits_probe=list
+        ),
+    )
+
+    async def no_scan(self: Any, **_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(AgentService, "refresh_local_backends", no_scan)
+
+    path = tmp_path / "config.toml"
+    cfg = NetllmConfig()
+    save_config(cfg, path)
+    app = create_app(cfg, config_path=path)
+
+    edited = load_config(path)
+    edited.routing.health_ttl_s = 77
+    save_config(edited, path)
+
+    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+    resp = client.post(
+        "/netllm/v1/admin/config", json={"agent": {"keep_awake": "always"}}
+    )
+    assert resp.status_code == 200, resp.text
+    saved = load_config(path)
+    assert saved.agent.keep_awake == "always"
+    assert saved.routing.health_ttl_s == 77
+    assert cfg.agent.keep_awake == "always"
+    assert backend.held
+
+
 @pytest.mark.asyncio
 async def test_agent_status_apply_config_and_stop() -> None:
     service, backend = _service("while_serving")

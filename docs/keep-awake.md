@@ -19,7 +19,7 @@ Changes apply immediately: no restart. With no agent running, `netllm keep-awake
 | Mode | Holds the lock |
 |------|----------------|
 | `off` (default) | Never. The machine sleeps as its power settings say. |
-| `while_serving` (`on`) | While at least one local engine (oMLX, Ollama, LM Studio, vLLM, …) is online. If no local engine is up, this machine has nothing to serve, so it's allowed to sleep. The lock comes back within about 5 seconds of an engine starting. |
+| `while_serving` (`on`) | While at least one local engine (oMLX, Ollama, LM Studio, vLLM, …) is running. An engine too busy to answer its health check still counts. If no local engine is up, this machine has nothing to serve, so it's allowed to sleep. The lock comes back within about 5 seconds of an engine starting. |
 | `always` | For as long as the agent runs, whether or not an engine is up. |
 
 The lock is released when the agent stops, when you quit the macOS app, and when you switch the setting off. Every OS also drops it automatically if the agent process exits or crashes, so a crash can't leave a machine pinned awake.

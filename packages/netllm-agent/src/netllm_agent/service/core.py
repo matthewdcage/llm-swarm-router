@@ -172,14 +172,18 @@ class AgentServiceCore:
 
     def serving_locally(self) -> bool:
         """True when this machine can answer a model request itself: at
-        least one enabled local engine (not a peer, not cloud) is online.
-        The ``while_serving`` keep-awake input."""
+        least one enabled local engine (not a peer, not cloud) is running.
+        The ``while_serving`` keep-awake input.
+
+        ``timeout`` counts: an engine deep in a long generation can miss its
+        health probe, and that is the worst moment to let the machine sleep.
+        A stopped engine refuses the connection and reads ``offline``."""
         return any(
             backend.enabled
             and backend.local
             and not backend.cloud_provider
             and not backend.id.startswith("peer:")
-            and backend.health.status == "online"
+            and backend.health.status in ("online", "timeout")
             for backend in self.pool.backends
         )
 
