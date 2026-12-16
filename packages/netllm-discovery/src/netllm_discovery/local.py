@@ -257,17 +257,22 @@ async def _classify_provider_at_url(
     enabled: set[str],
     config: NetllmConfig,
 ) -> str | None:
-    """Disambiguate oMLX vs Strata vs Basalt (all can default to :8080)."""
-    key_strata = resolve_api_key_for_url(base_url, "strata", config)
-    if "strata" in enabled and await probe_strata_identity(
-        base_url, client, api_key=key_strata or None
-    ):
-        return "strata"
+    """Disambiguate oMLX vs Strata vs Basalt (all can default to :8080).
+
+    Basalt first: its /health carries `service: "basalt"` and nothing else
+    does, while Strata's probe only checks for a `loaded` key, which Basalt
+    also has -- probing Strata first would mislabel every Basalt server.
+    """
     key_basalt = resolve_api_key_for_url(base_url, "basalt", config)
     if "basalt" in enabled and await probe_basalt_identity(
         base_url, client, api_key=key_basalt or None
     ):
         return "basalt"
+    key_strata = resolve_api_key_for_url(base_url, "strata", config)
+    if "strata" in enabled and await probe_strata_identity(
+        base_url, client, api_key=key_strata or None
+    ):
+        return "strata"
     if "omlx" in enabled and await _probe_omlx_identity(base_url, client):
         return "omlx"
     return None

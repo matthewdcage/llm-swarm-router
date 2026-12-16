@@ -105,6 +105,39 @@ async def test_probe_basalt_identity_rejects_strata_health() -> None:
     assert await fetch_basalt_loaded("http://127.0.0.1:8095/v1", FakeClient()) is True
 
 
+@pytest.mark.asyncio
+async def test_classify_prefers_basalt_over_strata_on_shared_port() -> None:
+    """Basalt's /health also carries `loaded`, so Strata's probe would match it;
+    the classifier must try Basalt's `service` fingerprint first."""
+    from unittest.mock import AsyncMock, patch
+
+    from netllm_core.models import NetllmConfig
+    from netllm_discovery.local import _classify_provider_at_url
+
+    cfg = NetllmConfig()
+    cfg.discovery.providers = ["strata", "basalt"]
+    client = AsyncMock()
+    client.get = AsyncMock(
+        return_value=type(
+            "R",
+            (),
+            {
+                "status_code": 200,
+                "json": lambda self: {"status": "ok", "loaded": True, "service": "basalt"},
+            },
+        )()
+    )
+    with patch(
+        "netllm_discovery.local.probe_omlx_admin",
+        new_callable=AsyncMock,
+        return_value=None,
+    ):
+        pid = await _classify_provider_at_url(
+            "http://127.0.0.1:8080/v1", client, {"strata", "basalt"}, cfg
+        )
+    assert pid == "basalt"
+
+
 def test_parse_basalt_state_tags_engine() -> None:
     from netllm_discovery.engine_state import parse_basalt_state
 
