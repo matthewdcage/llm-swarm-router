@@ -34,6 +34,7 @@ from netllm_core.models import (
     ModelPool,
     RoutingStrategy,
 )
+from netllm_core.prefill_line import PrefillLines
 from netllm_core.scoring import (
     ETA_STRATEGIES,
     STICKY_RATIO,
@@ -233,6 +234,8 @@ class RouterPool:
         # for this conversation), from the engine's own usage report.
         self._session_prefix: OrderedDict[str, tuple[str, int]] = OrderedDict()
         self._session_lock = threading.Lock()
+        # Prompts sent under ETA scoring that each backend has yet to read.
+        self._prefills = PrefillLines()
         self.sticky_yields = 0
 
     def _prune_model_state(self) -> None:
@@ -443,8 +446,16 @@ class RouterPool:
             hops = self._own_peer_hops
             hops[backend.base_url] = hops.get(backend.base_url, 0) + 1
 
-    def release(self, backend: Backend) -> None:
-        """Mark a request complete on this backend."""
+    def release(
+        self, backend: Backend, estimate: RequestEstimate | None = None
+    ) -> None:
+        """Mark a request complete on this backend.
+
+        ``estimate`` is the object selection was given for this request: it
+        takes the request out of the backend's line of unread prompts.
+        """
+        if estimate is not None:
+            self._prefills.drop(backend.id, estimate)
         backend.in_flight = max(0, backend.in_flight - 1)
         current = self._rebuilt_row(backend)
         if current is not None:
@@ -1303,6 +1314,7 @@ class RouterPool:
                     rtt_ms=store.rtt_ms.get(b.id, 0.0),
                     substitute=b.id in substitute_ids,
                     own_finished=self._recently_finished(b.base_url),
+                    prefill_wait_s=self._prefills.wait_s(b.id),
                 )
             )
         return out
@@ -1315,6 +1327,7 @@ class RouterPool:
         *,
         sticky_id: str | None = None,
     ) -> Backend | None:
+        request = estimate  # the caller's object; ``release`` is given it too
         key = estimate.session_key
         served_by = self._session_served_by(key) if key else None
         cache_warm = False
@@ -1377,6 +1390,7 @@ class RouterPool:
                 self._round_robin_idx += 1
         if key:
             self._note_session_served(key, pick.backend.id)
+        self._prefills.add(pick.backend.id, request, pick.parts["prefill"])
         self.eta_decisions += 1
         self.last_eta_decision = {
             "backend_id": pick.backend.id,

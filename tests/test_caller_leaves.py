@@ -97,7 +97,9 @@ class Engine:
 
 
 @asynccontextmanager
-async def _router(engines: int) -> AsyncIterator[tuple[str, Any, list[Engine]]]:
+async def _router(
+    engines: int, scoring: str = "legacy"
+) -> AsyncIterator[tuple[str, Any, list[Engine]]]:
     rows = [Engine() for _ in range(engines)]
     servers = []
     for e in rows:
@@ -108,6 +110,7 @@ async def _router(engines: int) -> AsyncIterator[tuple[str, Any, list[Engine]]]:
     data["swarm"]["mdns"] = False
     data["agent"]["advertise"] = False
     data["discovery"]["providers"] = []
+    data["routing"]["scoring"] = scoring
     data["routing"]["backends"] = [
         {"base_url": e.url, "provider": "custom", "enabled": True, "local": True}
         for e in rows
@@ -170,3 +173,21 @@ async def test_a_caller_who_waits_still_gets_the_answer() -> None:
     assert reply.status_code == 200
     assert reply.json()["choices"][0]["message"]["content"] == "hello"
     assert reply.headers["x-netllm-served-by"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_hanging_up_gives_up_the_place_in_line(stream: bool) -> None:
+    """The scorer stops counting a long prompt once nobody waits for it."""
+    long = [{"role": "user", "content": "word " * 100_000}]
+    body = {**CHAT, "messages": long, "stream": stream}
+    async with _router(1, scoring="eta") as (url, service, [engine]):
+        [backend] = service.pool.backends
+        line = service.pool._prefills  # noqa: SLF001
+        async with httpx.AsyncClient(base_url=url, timeout=30) as client:
+            call = asyncio.create_task(client.post("/v1/chat/completions", json=body))
+            await asyncio.wait_for(engine.started.wait(), 20)
+            assert line.wait_s(backend.id) > 60
+            call.cancel()
+            async with asyncio.timeout(10):
+                while line.wait_s(backend.id):
+                    await asyncio.sleep(0.01)
