@@ -142,6 +142,32 @@ final class SettingsModelRefreshTests: XCTestCase {
         XCTAssertTrue(model.hasUnsavedEdits)
     }
 
+    /// Save writes the whole draft, so a menu bar toggle made after the window
+    /// loaded must reach the draft first.
+    func testKeepAwakeSetElsewhereSurvivesAnUnrelatedEdit() throws {
+        let model = makeModel()
+        try model.adoptLoadedDocument(NetllmConfigDocument())
+        model.addModel(qwen4, toPool: model.addModelPool())
+
+        var disk = NetllmConfigDocument()
+        disk.agent.keep_awake = "while_serving"
+        model.adoptKeepAwake(from: disk)
+        XCTAssertEqual(model.document.agent.keep_awake, "while_serving")
+        XCTAssertFalse(model.pools(containing: qwen4).isEmpty)
+    }
+
+    func testKeepAwakeChosenInSettingsWinsOverTheFile() throws {
+        let model = makeModel()
+        try model.adoptLoadedDocument(NetllmConfigDocument())
+        model.document.agent.keep_awake = "always"
+
+        var disk = NetllmConfigDocument()
+        disk.agent.keep_awake = "while_serving"
+        model.adoptKeepAwake(from: disk)
+        XCTAssertEqual(model.document.agent.keep_awake, "always")
+        XCTAssertTrue(model.hasUnsavedEdits)
+    }
+
     func testReloadKeepsUnsavedClusterTokenToggle() throws {
         let model = makeModel()
         try model.adoptLoadedDocument(NetllmConfigDocument())

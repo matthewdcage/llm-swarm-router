@@ -10,7 +10,7 @@ User-facing guides for **llm-swarm-router** (netllm). For developers and agents,
 | **Linux** | [linux-install.md](linux-install.md) | [linux-troubleshooting.md](linux-troubleshooting.md) |
 | **Windows** | [windows-install.md](windows-install.md) | [windows-troubleshooting.md](windows-troubleshooting.md) |
 
-Overview: [platform-matrix.md](platform-matrix.md)
+Overview: [platform-matrix.md](platform-matrix.md) · Keep a peer awake while it serves: [keep-awake.md](keep-awake.md)
 
 ## Releases
 
