@@ -26,6 +26,7 @@ from netllm_core.doctor_checks import (
     extend_or_pass,
 )
 from netllm_core.harness_detection import detect as detect_harness
+from netllm_core.keep_awake import keep_awake_doctor_checks
 from netllm_core.known_harnesses import KNOWN_HARNESSES
 from netllm_core.local_providers import api_key_env_for
 from netllm_core.models import (
@@ -33,6 +34,7 @@ from netllm_core.models import (
     default_config_path,
     is_lan_listen,
     listen_port,
+    load_config,
     save_config,
 )
 from netllm_core.platform import (
@@ -103,6 +105,8 @@ DOCTOR_CHECK_IDS = (
     "config.schema_version",
     "swarm.mdns_available",
     "swarm.peer_config",
+    "agent.keep_awake",
+    "agent.keep_awake_limits",
 )
 
 
@@ -514,6 +518,8 @@ def doctor_payload(
             )
         )
 
+    checks.extend(keep_awake_doctor_checks(service.keep_awake.snapshot()))
+
     return doctor_report(checks)
 
 
@@ -818,6 +824,27 @@ def apply_config_patch(
     except config_guards.ConfigGuardError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return updated
+
+
+def config_patch_base(
+    cfg: NetllmConfig, patch: dict[str, Any], config_path: Path | None
+) -> NetllmConfig:
+    """The config a patch is written on top of: `cfg` (this process's copy),
+    except for a patch that only sets `agent.keep_awake`, which goes on top of
+    the file.
+
+    The menu bar toggle and `netllm keep-awake` send that patch at any time,
+    including after macOS Settings saved other edits to the file that this
+    process has not loaded yet (they wait for a restart). Writing `cfg` back
+    would silently drop those edits.
+    """
+    agent_patch = patch.get("agent")
+    if set(patch) != {"agent"} or not isinstance(agent_patch, dict):
+        return cfg
+    path = config_path or default_config_path()
+    if set(agent_patch) != {"keep_awake"} or not path.is_file():
+        return cfg
+    return load_config(path)
 
 
 def save_config_patch(

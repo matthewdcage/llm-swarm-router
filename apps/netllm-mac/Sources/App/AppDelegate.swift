@@ -116,6 +116,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AppControlHandling {
         while done.wait(timeout: .now() + 0.05) == .timedOut, Date() < deadline {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
         }
+        // IOKit would drop it at exit anyway; release explicitly so the log
+        // and `pmset -g assertionslog` show a clean end.
+        MenubarAppModel.shared.keepAwake.releaseAll()
         AppLogger.log("applicationWillTerminate finished state=\(Self.describe(server.state))")
     }
 

@@ -390,8 +390,8 @@ CHAIN: list[dict[str, Any]] = [
     # so routing.allow_cloud_inject is true, the caller's Authorization key
     # mints the openai-cloud row, and schedule.strategy_attempts is 2 (pool
     # row + extra). What it never becomes is a *candidate*: the row has a
-    # blind catalog, and pool.backends_for_model ends with `healthy or
-    # candidates`, so a healthy pool row that serves the requested name
+    # blind catalog, and pool.backends_for_model returns rows that are down
+    # only when nothing is up, so a healthy pool row that serves the requested name
     # hides every blind row. Attempt 2 therefore selects nothing and the
     # loop ends for want of a candidate, not at the cap. The D7 flip proper
     # (the injected row earning the extra attempt) is pinned by

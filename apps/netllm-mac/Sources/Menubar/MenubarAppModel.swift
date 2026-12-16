@@ -24,6 +24,10 @@ final class MenubarAppModel {
 
     let updateController = UpdateController.shared
 
+    /// agent.keep_awake: holds the IOPMAssertion for an agent this app
+    /// launched, and carries what the popover/menu/Settings show.
+    let keepAwake = KeepAwakeController()
+
     private(set) var stats = StatsSnapshot()
     private(set) var telemetrySnapshot = TelemetrySnapshot()
 
@@ -219,6 +223,25 @@ final class MenubarAppModel {
         }
     }
 
+    /// Popover toggle / menu item: on means "while serving" unless the
+    /// user already chose "always" in Settings.
+    func setKeepAwake(_ enabled: Bool) {
+        let current = keepAwake.mode
+        let next: KeepAwakeMode = enabled ? (current == .always ? .always : .whileServing) : .off
+        setKeepAwakeMode(next)
+    }
+
+    func setKeepAwakeMode(_ mode: KeepAwakeMode) {
+        guard isRunning else { return }
+        let host = AppConfig.connectableHost(for: config.bindHost)
+        let baseURL = URL(string: "http://\(host):\(config.port)")!
+        Task {
+            if await AgentAPI.setKeepAwake(baseURL: baseURL, mode: mode) {
+                statsPoller?.pollOnce()
+            }
+        }
+    }
+
     func checkForUpdates() {
         Task { await updateController.checkOnce(force: true) }
     }
@@ -231,6 +254,7 @@ final class MenubarAppModel {
     func quitApp() {
         Task {
             await server.stop()
+            keepAwake.releaseAll()
             NSApp.terminate(nil)
         }
     }
@@ -241,6 +265,7 @@ final class MenubarAppModel {
 
     func syncStatsFromPoller(_ snap: StatsSnapshot) {
         stats = snap
+        keepAwake.reconcile(agentRunning: server?.isRunning ?? false, status: snap.keepAwake)
     }
 
     private func syncPollerRunning() {
@@ -250,6 +275,8 @@ final class MenubarAppModel {
         } else {
             statsPoller.stop()
             telemetryPoller.stop()
+            // Agent stopped (or crashed): nothing is being served.
+            keepAwake.releaseAll()
         }
         syncFromPoller()
     }

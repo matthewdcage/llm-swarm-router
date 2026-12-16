@@ -238,7 +238,7 @@ async def _run_attempt(
         except Exception as exc:
             if adapter.classify_error(exc):
                 recorder.failure(backend=use_backend, model=plan.model, exc=exc)
-                nxt = next_peer_v1_base_url(backend, v1_base)
+                nxt = next_peer_v1_base_url(backend, v1_base, exc)
                 if nxt:
                     logger.warning(
                         "%s %s failed (attempt %s), retry peer path %s: %s",
@@ -355,7 +355,7 @@ async def _connect_stream(
         except BaseException as exc:
             if isinstance(exc, Exception) and adapter.classify_error(exc):
                 recorder.failure(backend=use_backend, model=plan.model, exc=exc)
-                nxt = next_peer_v1_base_url(backend, v1_base)
+                nxt = next_peer_v1_base_url(backend, v1_base, exc)
                 if nxt:
                     logger.warning(
                         "%s stream %s failed (attempt %s), retry peer path %s: %s",

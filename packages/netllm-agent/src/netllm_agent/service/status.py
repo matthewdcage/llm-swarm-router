@@ -182,6 +182,10 @@ class StatusMixin:
             "version": get_version(),
             "max_concurrency": self.config.agent.max_concurrency,
             "draining": self.draining,
+            # agent.keep_awake: setting, whether the OS hold is taken, and
+            # why not when it is not (netllm_core.keep_awake). Additive and
+            # ~300 bytes; also tells peers which machines may doze off.
+            "keep_awake": self.keep_awake.snapshot(),
             "routing_capacity": {
                 "spillover_max_local_in_flight": (
                     self.config.routing.spillover_max_local_in_flight
@@ -285,8 +289,12 @@ class StatusMixin:
         self.attach_bench_to_state()
         return self.pool.model_state.to_wire(self.local_state_backend_ids())
 
-    def model_state_payload(self) -> dict[str, Any]:
-        """Mesh-wide model state for ``GET /netllm/v1/model-state``."""
+    def model_state_payload(self, decisions: int = 0) -> dict[str, Any]:
+        """Mesh-wide model state for ``GET /netllm/v1/model-state``.
+
+        ``decisions`` adds that many of the latest ETA decisions, newest
+        last, each with the values it was scored on.
+        """
         self.attach_bench_to_state()
         store = self.pool.model_state
         local_ids = self.local_state_backend_ids()
@@ -318,6 +326,11 @@ class StatusMixin:
             "rtt_ms": {bid: round(ms, 1) for bid, ms in store.rtt_snapshot().items()},
             "machines": machines,
             "last_eta_decision": self.pool.last_eta_decision,
+            **(
+                {"eta_decisions": list(self.pool.eta_history)[-decisions:]}
+                if decisions > 0
+                else {}
+            ),
         }
 
     def peer_config_warnings(self) -> list[str]:

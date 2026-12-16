@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from urllib.parse import urlsplit
 
 from netllm_core.pool import RouterPool
 from netllm_sdk_anthropic.client import AnthropicUpstreamError
@@ -155,7 +156,8 @@ def model_not_found_error(
 
     Degrades to a status-less error (route-mapped to 502) when the pool
     holds no backends at all — with nothing discovered, "model not found"
-    would point the caller at the wrong problem.
+    would point the caller at the wrong problem. Likewise a 503 when engines
+    with an unknown catalog are stopped: one of them may well serve it.
     """
     if not pool.backends:
         return OpenAIUpstreamError("No healthy backends available for model")
@@ -163,6 +165,19 @@ def model_not_found_error(
     if not known:
         known = pool.known_models()
     listing = ", ".join(known) if known else "none discovered yet"
+    stopped = pool.stopped_engines()
+    if stopped:
+        # host:port only; a configured base URL may carry a login.
+        names = ", ".join(
+            f"{b.provider} at {url.hostname}:{url.port or url.scheme}"
+            for b in stopped
+            for url in [urlsplit(b.base_url)]
+        )
+        return OpenAIUpstreamError(
+            f"No running engine serves '{model}'. Not running: {names}. "
+            f"Known models: {listing}.",
+            status_code=503,
+        )
     return OpenAIUpstreamError(
         f"Model '{model}' not found on any backend. "
         f"Known models: {listing}. "

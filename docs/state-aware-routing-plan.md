@@ -448,6 +448,12 @@ filters** (exclude_ids, context fit, caps). HRW's property is exactly what
 affinity needs: adding/removing a node only remaps keys that scored highest
 on that node.
 
+> **Changed 2026-12-16:** the sticky node is now only the node that last
+> *served* the key. A key this router has never sent anywhere has no cache
+> to protect, yet the hash owner kept it whenever it fell inside the
+> hysteresis band below, so new conversations went to machines already
+> known to be slower. Plain ETA places the first turn (exact ties rotate).
+
 ### Scoring integration (needs `scoring = "eta"`)
 
 - On the sticky node, prefill cost drops to the **new** tokens only:

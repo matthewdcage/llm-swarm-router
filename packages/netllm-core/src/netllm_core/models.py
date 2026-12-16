@@ -70,6 +70,7 @@ RoutingStrategy = Literal[
 ]
 
 AgentRole = Literal["peer", "gateway"]
+KeepAwakeMode = Literal["off", "while_serving", "always"]
 MeshCoordinatorMode = Literal["off", "gateway"]
 ProviderId = Literal[
     "omlx",
@@ -490,6 +491,17 @@ class AgentConfig(ConfigModel):
     # 0 = unlimited (pre-existing behavior; only the sending machine's own
     # config controls this — no peer imposes it on another).
     max_concurrency: int = Field(default=0, ge=0)
+    # Hold an OS-native "do not idle-sleep" lock so this machine stays
+    # available to the mesh (netllm_core.keep_awake; docs/keep-awake.md).
+    # Opt-in: "off" changes nothing. Hot-applied, no restart.
+    keep_awake: KeepAwakeMode = Field(
+        default="off",
+        description=(
+            "Keep this computer awake while serving models. while_serving: "
+            "only while a local backend is online. always: whenever the "
+            "agent runs. Lid-close and low-battery sleep still apply."
+        ),
+    )
 
     @field_validator("listen")
     @classmethod
@@ -755,6 +767,10 @@ class Backend(BaseModel):
     peer_listen_candidates: list[str] = Field(default_factory=list)
     # Kind of the URL backing base_url (lan, vpn, …) when known.
     peer_path_kind: str = ""
+    # Peer rows only: models whose engine the peer last reported stopped. Kept
+    # apart from health.models so the peer is tried for them only when nothing
+    # that is running has the model. Local bookkeeping, never sent.
+    offline_models: list[str] = Field(default_factory=list, exclude=True)
 
     @computed_field  # type: ignore[prop-decorator]
     @property

@@ -15,7 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from netllm_core.health import is_connect_failure
-from netllm_core.pool import is_capacity_error
+from netllm_core.pool import is_capacity_error, is_too_large_error
 from netllm_core.usage_signals import UsageSignals, parse_usage_signals
 
 from netllm_agent.metrics import (
@@ -322,6 +322,10 @@ class AttemptRecorder:
             served = pool.resolver.upstream_model(
                 model, backend, exact_model_only=exact
             )
+            if estimate is not None:
+                pool.note_prompt_served(
+                    backend, model, estimate.prompt_tokens, exact_model_only=exact
+                )
             pool.model_state.observe(
                 backend.id,
                 served or model,
@@ -394,9 +398,19 @@ class AttemptRecorder:
             return
         self._recorded_failures.append(exc)
         status_code = getattr(exc, "status_code", None)
+        too_large = is_too_large_error(str(exc))
+        plan = self._plan
+        if too_large and plan is not None:
+            self._service.pool.note_too_large(
+                backend,
+                model,
+                plan.estimate.prompt_tokens,
+                exact_model_only=plan.exact_model_only,
+            )
         self._service.pool.mark_failure(
             backend,
-            capacity=is_capacity_error(status_code, str(exc)),
+            # Too large is about the prompt, not the engine: never a strike.
+            capacity=too_large or is_capacity_error(status_code, str(exc)),
             status_code=status_code,
             connect_error=is_connect_failure(exc),
         )
