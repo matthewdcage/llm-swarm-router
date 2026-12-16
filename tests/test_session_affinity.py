@@ -121,13 +121,37 @@ def _sticky_for(key: str, ids: list[str]) -> str:
 
 
 def test_conversation_turns_stick_to_one_node() -> None:
+    """Placed by ETA on the first turn, then kept where it was served."""
     pool = _pool(_b("a"), _b("b"), _b("c"))
     est = RequestEstimate(
         prompt_tokens=500, cached_prefix_tokens=400, session_key="conv-1"
     )
     picks = {pool.select_backend(M, "least_load", estimate=est).id for _ in range(6)}
-    assert picks == {_sticky_for("conv-1", ["a", "b", "c"])}
-    assert pool.sticky_hits == 6 and pool.sticky_yields == 0
+    assert len(picks) == 1
+    assert pool.sticky_hits == 5 and pool.sticky_yields == 0
+
+
+def test_new_conversation_goes_to_the_fastest_node() -> None:
+    """Live (2026-12-16), eight new conversations on two Macs: each was given
+    a home by hash and kept it inside the hysteresis band, so one went to
+    the mini at 12.5 s with the MacBook at 10.1 s. There is no cache to
+    protect on a first turn."""
+    pool = _pool(_b("mini"), _b("mbp"))
+    for node, tps in (("mini", 80.0), ("mbp", 100.0)):  # mini 25% slower
+        pool.model_state.upsert(
+            ModelState(
+                backend_id=node, model=M, samples=9, decode_tps=tps, prefill_tps=700.0
+            )
+        )
+    for i in range(20):
+        est = RequestEstimate(prompt_tokens=20, max_tokens=260, session_key=f"new-{i}")
+        assert pool.select_backend(M, "least_load", estimate=est).id == "mbp"
+    assert pool.sticky_hits == pool.sticky_yields == 0
+
+    # Once the mini has served a conversation, the same gap keeps it there.
+    pool._note_session_served("old", "mini")  # noqa: SLF001
+    est = RequestEstimate(prompt_tokens=20, max_tokens=260, session_key="old")
+    assert pool.select_backend(M, "least_load", estimate=est).id == "mini"
 
 
 def test_sticky_yields_when_much_slower_and_skips_when_full() -> None:
@@ -164,6 +188,7 @@ def test_short_conversation_yields_to_idle_node() -> None:
     pool = _pool(_b("a"), _b("b"))
     key = "short"
     sticky = _sticky_for(key, ["a", "b"])
+    pool._note_session_served(key, sticky)  # noqa: SLF001
     pool.backend_by_id(sticky).in_flight = 1
     est = RequestEstimate(prompt_tokens=500, cached_prefix_tokens=400, session_key=key)
     assert pool.select_backend(M, "least_load", estimate=est).id != sticky
@@ -200,6 +225,7 @@ def test_sticky_survives_state_noise_with_cached_prefix() -> None:
             backend_id=sticky, model=M, samples=9, decode_tps=25.0, prefill_tps=300.0
         )
     )
+    pool._note_session_served(key, sticky)  # noqa: SLF001
     est = RequestEstimate(
         prompt_tokens=8000, cached_prefix_tokens=7800, session_key=key
     )
@@ -256,22 +282,13 @@ def test_status_reports_sticky_counters() -> None:
 # ----------------------------------------------- load-bounded affinity
 
 
-def _keys_owned_by(owner: str, ids: list[str], n: int) -> list[str]:
-    out, i = [], 0
-    while len(out) < n:
-        k = f"conv-{i}"
-        if _sticky_for(k, ids) == owner:
-            out.append(k)
-        i += 1
-    return out
-
-
 def test_affinity_never_folds_one_machine() -> None:
-    """Six concurrent long conversations that all hash to the same Mac must
-    not all land on it: the sticky node is capped at ceil(1.25 × fair share)."""
+    """Six long conversations last served by the same Mac must not all land
+    on it at once: the sticky node is capped at ceil(1.25 × fair share)."""
     a, b = _b("a"), _b("b")
     pool = _pool(a, b)
-    for key in _keys_owned_by("a", ["a", "b"], 6):
+    for key in (f"conv-{i}" for i in range(6)):
+        pool._note_session_served(key, "a")  # noqa: SLF001
         est = RequestEstimate(
             prompt_tokens=45000, cached_prefix_tokens=44800, session_key=key
         )
@@ -309,6 +326,7 @@ def test_no_affinity_when_cache_is_gone() -> None:
     key = "conv-cold"
     sticky = _sticky_for(key, ["a", "b"])
     other = "b" if sticky == "a" else "a"
+    pool._note_session_served(key, sticky)  # noqa: SLF001
     est = RequestEstimate(
         prompt_tokens=30000, cached_prefix_tokens=29000, session_key=key
     )
