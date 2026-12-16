@@ -25,14 +25,6 @@ netllm discovers Basalt like other local providers when `basalt` is listed under
 
 Per-URL keys can be stored in `[[routing.backends]]` like other providers.
 
-## This host
-
-- Pack: `Qwen4-35B-A3B-MXFP8.basalt` (57.5 GiB, MXFP8 experts + Q8_0 dense, KLD 0.0390).
-- Config: `/mnt/nvme-models/basalt/configs/basalt-qwen4-mxfp8.json` (int8 KV, ctx 262144, DFlash2 drafter spec 8, max-running 8, vision dynamic, prompt + conversation caches).
-- Unit: `~/.config/systemd/user/basalt.service` → `/mnt/nvme-models/basalt/scripts/basalt-serve.sh`.
-- netllm: `[discovery.provider_urls].basalt = ["http://127.0.0.1:1920/v1"]`, backend row `b-basalt-1920` with `provider = "basalt"`, and the model id in the `qwen4-35b` pool + alias.
-- Dashboard: engine `basalt` + GPU mode `basalt` (Basalt + lazy Strata on :8095) in `/mnt/nvme-models/strata-eval/dashboard/server.py`.
-
 ## Coexistence with Strata / oMLX
 
 All three can default to `:8080`. Identity order in the classifier: Basalt (`service` field) → Strata (`loaded` key) → oMLX (admin probe). A pinned `provider_urls` entry always wins over the scan order.
