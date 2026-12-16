@@ -41,6 +41,8 @@ FROZEN_CLI_CHECK_IDS = frozenset(
         "agent.port_conflict",
         "swarm.mdns_advertise",
         "swarm.mdns_multicast",
+        "agent.keep_awake",
+        "agent.keep_awake_limits",
     }
 )
 
@@ -54,6 +56,10 @@ def _hermetic(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(cli_diagnose, "scan_local_providers", _one_online)
     monkeypatch.setattr(cli_diagnose, "mdns_available", lambda: False)
+    # No live /status read for the keep-awake rows (a dev box may run an agent).
+    monkeypatch.setattr(
+        "netllm_cli.commands.keep_awake.fetch_keep_awake_state", lambda *a, **k: None
+    )
     monkeypatch.setattr("netllm_discovery.runtime.check_listen_port", lambda _cfg: None)
     monkeypatch.setattr("netllm_discovery.lan.local_lan_ip", lambda: "192.168.1.5")
     monkeypatch.setattr(

@@ -84,6 +84,7 @@ Prefer `./netllm` from the repo root, works without global PATH (`uv run` wrappe
 | `./netllm bench [--model M] [--allow-load]` | Baseline-benchmark this machine's engines (pp/s, tg/s, TTFT per engine+model); stored in the state dir and gossiped |
 | `./netllm status --models` | Per-(node, engine, model) state: loaded, context, tok/s, queue, RTT |
 | `./netllm drain [on\|off]` | Stop/resume receiving new swarm work (runtime-only, resets on restart) |
+| `./netllm keep-awake [on\|always\|off\|status]` | Keep this machine awake while serving (`agent.keep_awake`; IOPMAssertion / logind inhibitor / Windows power request — [docs/keep-awake.md](docs/keep-awake.md)) |
 | `./netllm config-edit` | Open `config.toml` in `$EDITOR` |
 | `./netllm config export` | Full config as JSON to stdout (settings UI) |
 | `./netllm config schema` | Config form schema JSON (same as `GET /netllm/v1/config/schema`; works without a running agent) |

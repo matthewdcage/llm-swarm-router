@@ -320,6 +320,8 @@ function networkThisNodeSection(root) {
   });
   grid.appendChild(concurrency);
 
+  grid.appendChild(networkKeepAwakeField(agent));
+
   body.appendChild(grid);
 
   const meta = el("div", "field-grid");
@@ -332,6 +334,48 @@ function networkThisNodeSection(root) {
   body.appendChild(
     textEl("p", "field-help", "Listen address and port changes apply after Save + restart agent.")
   );
+}
+
+const KEEP_AWAKE_MODES = [
+  { value: "off", label: "Off" },
+  { value: "while_serving", label: "While serving" },
+  { value: "always", label: "Always" },
+];
+
+/** One line saying what the OS actually granted (status.keep_awake). */
+function networkKeepAwakeStatusText(live, mode) {
+  if (!live) return "Applies when the agent is running.";
+  if (live.mode !== mode) return "Save to apply — no restart needed.";
+  if (mode === "off") return "This computer may idle-sleep and drop out of the mesh.";
+  if (live.held) return `Holding: ${live.holder || live.backend}`;
+  return `Not holding: ${live.reason || "waiting"}`;
+}
+
+/**
+ * agent.keep_awake — keep this computer awake while it serves models, via
+ * the OS's own mechanism (IOPMAssertion / logind inhibitor / power request).
+ * The OS limits it reports (lid close, battery) are listed under the control.
+ */
+function networkKeepAwakeField(agent) {
+  const mode = agent.keep_awake || "off";
+  const live = state.status?.keep_awake || null;
+  const wrap = networkFieldGroup(
+    "Keep this computer awake",
+    networkSegmented(KEEP_AWAKE_MODES, mode, (v) => {
+      state.configDraft.agent.keep_awake = v;
+      markDirty();
+      render();
+    }),
+    networkKeepAwakeStatusText(live, mode),
+    live && live.wanted && !live.held && live.mode === mode ? "field-help text-warn" : "field-help"
+  );
+  const limits = live && live.mode === mode ? asArray(live.limits) : [];
+  if (limits.length) {
+    const list = el("ul", "field-help");
+    limits.forEach((note) => list.appendChild(textEl("li", "", note)));
+    wrap.appendChild(list);
+  }
+  return wrap;
 }
 
 function networkProviderCard(providerId) {
