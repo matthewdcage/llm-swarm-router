@@ -1320,16 +1320,14 @@ class RouterPool:
         cache_warm = False
         if sticky_id is None and key and len(inputs) > 1:
             # The node that last served this key holds its prefix cache, so
-            # it is the sticky node; a key never served here falls back to
-            # rendezvous placement over the candidates that survived the
-            # hard filters (membership changes only remap the keys whose
-            # top-scoring node came or went).
+            # it is the sticky node. A key this router never sent anywhere
+            # has no cache to protect: plain ETA places it (exact ties
+            # rotate), and it sticks from its second turn on.
             served = next((c for c in inputs if c.backend.id == served_by), None)
-            owner = served or max(inputs, key=lambda c: _hrw_score(key, c.backend.id))
-            if sticky_eligible(owner, inputs):
-                sticky_id = owner.backend.id
-                cache_warm = owner is served
-            else:
+            if served is not None and sticky_eligible(served, inputs):
+                sticky_id = served.backend.id
+                cache_warm = True
+            elif served is not None:
                 # Over its load bound, offline or cold: no affinity this
                 # turn (plain ETA decides). Affinity resumes once the node
                 # has headroom.
