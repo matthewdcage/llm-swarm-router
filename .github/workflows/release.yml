@@ -191,6 +191,21 @@ jobs:
             dist/netllm-*-windows-x64.zip.sha256
             packaging/windows/winget/netllm.yaml
 
+  # A build that never got a runner ends as "cancelled", which nobody is told
+  # about, while the release is already public. always() makes this run anyway
+  # and turn the run red. Re-running the lost build re-runs this too.
+  verify-release-assets:
+    needs: [resolve-version, build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    if: always() && github.event_name == 'release' && !github.event.release.prerelease
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every platform's download and checksum is attached
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/scripts/check-release-assets.sh "$RELEASE_TAG"
+
   update-homebrew-formula:
     needs: resolve-version
     runs-on: ubuntu-latest

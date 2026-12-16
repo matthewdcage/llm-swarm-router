@@ -74,4 +74,4 @@ Details: [../docs/ci-and-release.md](../docs/ci-and-release.md).
 
 Platform subfolders are build outputs and scripts; no nested AGENTS.md unless ownership splits by OS team.
 
-Updated: 2026-12-09 (self-contained Linux/Windows packages, install-and-run smoke, notary log, macos-15 runners; local-notarized-dmg honours CODESIGN_IDENTITY, team-matched cert, sidecar)
+Updated: 2026-12-16 (`scripts/check-release-assets.sh` fails the release run when a published release lacks a download; self-contained Linux/Windows packages, install-and-run smoke, notary log, macos-15 runners; local-notarized-dmg honours CODESIGN_IDENTITY, team-matched cert, sidecar)

@@ -1724,6 +1724,17 @@ async function loadUpdateCheck(force = false) {
   } catch {
     state.updateInfo = null;
   }
+  // Every check, manual or not, sets when the next one is due.
+  if (state.updatePollTimer) startUpdatePolling();
+}
+
+/** What "Check now" found, in one line. */
+function updateCheckToast() {
+  const info = state.updateInfo;
+  if (info?.update_pending === "preparing") {
+    return `v${info.latest} is out, but its download is still being prepared`;
+  }
+  return "Update check complete";
 }
 
 async function loadLogs() {
@@ -2635,19 +2646,34 @@ function stopLogsPolling() {
   state.logsPollTimer = null;
 }
 
+const UPDATE_POLL_MS = 3600000;
+// While a release's package is still being built. The macOS app uses the same
+// cadence (UpdateController.pendingPollIntervalSeconds).
+const UPDATE_PENDING_POLL_MS = 600000;
+
 function startUpdatePolling() {
   stopUpdatePolling();
   if (!checkForUpdatesAutomatically()) return;
-  state.updatePollTimer = setInterval(() => {
-    if (!visible()) return;
-    loadUpdateCheck().then(() => {
-      if (state.page === "preferences") renderInBackground();
-    });
-  }, 3600000);
+  const preparing = state.updateInfo?.update_pending === "preparing";
+  state.updatePollTimer = setTimeout(
+    () => {
+      if (!visible()) {
+        startUpdatePolling();
+        return;
+      }
+      // loadUpdateCheck() schedules the next round.
+      loadUpdateCheck().then(() => {
+        if (state.page === "preferences" || state.page === "overview") {
+          renderInBackground();
+        }
+      });
+    },
+    preparing ? UPDATE_PENDING_POLL_MS : UPDATE_POLL_MS
+  );
 }
 
 function stopUpdatePolling() {
-  if (state.updatePollTimer) clearInterval(state.updatePollTimer);
+  if (state.updatePollTimer) clearTimeout(state.updatePollTimer);
   state.updatePollTimer = null;
 }
 

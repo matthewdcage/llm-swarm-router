@@ -252,6 +252,15 @@ def test_update_control_is_quiet_when_current_and_loud_only_when_not(dash) -> No
     button.click()
     assert dash.evaluate("() => state.page") == "preferences"
 
+    # Released but not downloadable yet: muted news, and still re-checkable.
+    dash.evaluate("() => navigate('overview')")
+    dash.evaluate(
+        "() => { state.updateInfo = {current: '1.0.0', latest: '1.2.3',"
+        " update_available: false, update_pending: 'preparing'}; render(); }"
+    )
+    expect(control.locator("span.muted")).to_have_text("v1.2.3 being prepared")
+    expect(control.get_by_role("button")).to_have_text("Check for updates")
+
     # A failed check is a failure, not "no update available".
     dash.evaluate("() => navigate('overview')")
     dash.evaluate(
@@ -261,6 +270,44 @@ def test_update_control_is_quiet_when_current_and_loud_only_when_not(dash) -> No
     expect(dash.locator(f"{MASTHEAD} .masthead-update .text-warn")).to_have_text(
         "check failed"
     )
+    assert dash.console_errors == []
+
+
+def test_a_release_still_being_prepared_is_rechecked_sooner(dash) -> None:  # noqa: ANN001
+    """Pending → a 10-minute timer, the release page as the manual route, and a
+    manual check that says so; resolved → back to hourly."""
+    answer = {
+        "current": "1.0.0",
+        "latest": "1.2.3",
+        "update_available": False,
+        "update_pending": "preparing",
+        "download_url": "https://example.com/releases/v1.2.3",
+        "asset_name": None,
+        "error": None,
+    }
+    dash.route("**/netllm/v1/update/check*", lambda route: route.fulfill(json=answer))
+    dash.evaluate(
+        "() => { window.__delays = []; const real = window.setTimeout;"
+        " window.setTimeout = (fn, ms, ...rest) => {"
+        "   if (ms >= 600000) window.__delays.push(ms);"
+        "   return real(fn, ms, ...rest); };"
+        " navigate('preferences'); }"
+    )
+    page = dash.locator("#page-preferences")
+    page.get_by_role("button", name="Check now").click()
+    expect(page).to_contain_text("v1.2.3 being prepared")
+    expect(page.get_by_role("link", name="Open release page")).to_have_attribute(
+        "href", "https://example.com/releases/v1.2.3"
+    )
+    expect(dash.locator("body")).to_contain_text(
+        "v1.2.3 is out, but its download is still being prepared"
+    )
+    assert dash.evaluate("() => window.__delays.at(-1)") == 600000
+
+    answer.update(update_available=True, update_pending=None)
+    page.get_by_role("button", name="Check now").click()
+    expect(page).to_contain_text("v1.2.3 available")
+    assert dash.evaluate("() => window.__delays.at(-1)") == 3600000
     assert dash.console_errors == []
 
 

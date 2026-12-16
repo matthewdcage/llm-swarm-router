@@ -199,14 +199,20 @@ struct UpdateBannerCard: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                case .available(let release):
-                    if release.hasDMGAsset {
-                        Text("Update available: v\(release.version) (you have v\(AppVersionInfo.short)).")
-                            .font(.subheadline)
-                    } else {
-                        Text("Update available: v\(release.version) — no macOS DMG on this release yet. Open the release page to download when available.")
-                            .font(.subheadline)
+                case .pending(let release):
+                    Text(
+                        release.isStillBeingPrepared()
+                            ? "v\(release.version) has been released, but its Mac download is still being prepared (you have v\(AppVersionInfo.short))."
+                            : "v\(release.version) has been released without a Mac download that can be verified and installed (you have v\(AppVersionInfo.short))."
+                    )
+                    .font(.subheadline)
+                    Button("Open Release Page") {
+                        controller.openReleaseNotes(for: release)
                     }
+                    .buttonStyle(.bordered)
+                case .available(let release):
+                    Text("Update available: v\(release.version) (you have v\(AppVersionInfo.short)).")
+                        .font(.subheadline)
                     updateActions(release: release, readyDMG: nil)
                 case .downloading(let progress):
                     HStack(spacing: 8) {
@@ -253,7 +259,7 @@ struct UpdateBannerCard: View {
                 }
                 .buttonStyle(.borderedProminent)
             } else if readyDMG == nil {
-                if release.hasDMGAsset, InstallLocation.canAutoInstall() {
+                if InstallLocation.canAutoInstall() {
                     Button("Download Update") {
                         Task { @MainActor in
                             controller.downloadUpdate(release: release)
@@ -261,7 +267,7 @@ struct UpdateBannerCard: View {
                     }
                     .buttonStyle(.borderedProminent)
                 } else {
-                    Button(release.hasDMGAsset ? "Download in Browser" : "Open Release Page") {
+                    Button("Download in Browser") {
                         Task { @MainActor in
                             controller.openDownloadInBrowser(for: release)
                         }
