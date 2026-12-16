@@ -5,8 +5,9 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
-from netllm_core.models import Backend, BackendHealth
+from netllm_core.models import Backend, BackendHealth, ModelPool
 from netllm_core.pool import RouterPool, shard_index
+from netllm_core.scoring import RequestEstimate
 
 _MOCK_ONLINE = {"status": "online", "models": ["m"], "model_count": 1}
 _MOCK_PEER_REACHABLE = {
@@ -121,6 +122,8 @@ def test_capacity_failure_does_not_trip_offline(_mock: object) -> None:
     assert is_capacity_error(502, "Error code: 502 - Model 'x' is busy") is True
     assert is_capacity_error(409, "conflict") is True
     assert is_capacity_error(400, "prefill_memory_exceeded: too large") is True
+    # oMLX aborting a running request: in-band, so there is no status.
+    assert is_capacity_error(None, "process memory limit exceeded") is True
     assert is_capacity_error(500, "boom") is False
     pool.mark_failure(backend, capacity=True)
     assert pool.is_healthy(backend) is True
@@ -840,3 +843,44 @@ def test_known_models_capability_filter() -> None:
     pool.set_backends([backend])
     assert pool.known_models(capability="embedding") == ["nomic-embed-text"]
     assert pool.known_models(capability="chat") == ["qwen2"]
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("scoring", ["legacy", "eta"])
+@pytest.mark.parametrize(
+    "strategy",
+    ["least_load", "failover", "round_robin", "local_first", "local_spillover"],
+)
+def test_recently_refused_size_is_skipped_by_every_strategy(
+    strategy: str, scoring: str, pooled: bool
+) -> None:
+    small, big = (
+        Backend(
+            id=name,
+            base_url=f"http://{name}:1/v1",
+            health=BackendHealth(models=["m"], status="online"),
+        )
+        for name in ("small", "big")
+    )
+    pool = RouterPool(
+        model_pools={"p": ModelPool(hosts=["small", "big"], models=["m"])}
+        if pooled
+        else {}
+    )
+    pool.scoring = scoring
+    pool.set_backends([small, big])
+
+    def picks(tokens: int, **kw: object) -> set[str]:
+        est = RequestEstimate(prompt_tokens=tokens)
+        rows = [pool.select_backend("m", strategy, estimate=est, **kw) for _ in "1234"]
+        return {b.id for b in rows if b is not None}
+
+    pool.note_too_large(small, "m", 100_000)
+    assert picks(120_000) == {"big"}
+    assert picks(120_000, exclude_ids={"big"}) == {"small"}, "a guess, not a ban"
+    # A prompt that size being served disproves the refusal.
+    pool.note_prompt_served(small, "m", 50_000)
+    assert picks(100_000) == {"big"}
+    pool.note_prompt_served(small, "m", 100_000)
+    assert "small" in picks(100_000) | picks(100_000, exclude_ids={"big"})
+    assert not pool._too_large

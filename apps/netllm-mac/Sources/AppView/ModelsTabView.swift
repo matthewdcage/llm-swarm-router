@@ -157,12 +157,12 @@ struct ModelsTabView: View {
         let needle = searchText.trimmingCharacters(in: .whitespaces)
         return groups.compactMap { group in
             var filtered = group
-            let titleMatches = group.title.localizedCaseInsensitiveContains(needle)
-                || group.subtitle.localizedCaseInsensitiveContains(needle)
+            let titleMatches = NameSearch.matches(group.title, query: needle)
+                || NameSearch.matches(group.subtitle, query: needle)
             if !titleMatches {
                 filtered.rows = group.rows.filter {
-                    $0.model.localizedCaseInsensitiveContains(needle)
-                        || $0.provider.localizedCaseInsensitiveContains(needle)
+                    NameSearch.matches($0.model, query: needle)
+                        || NameSearch.matches($0.provider, query: needle)
                 }
             }
             // Hide groups a filter empties (plan B2).

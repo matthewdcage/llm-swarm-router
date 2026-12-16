@@ -26,7 +26,7 @@ from netllm_core.mesh_capacity import (
     select_mesh_spillover,
 )
 from netllm_core.model_resolution import ModelResolver
-from netllm_core.model_state import ModelStateStore
+from netllm_core.model_state import PEER_REPORT_LAG_S, ModelStateStore
 from netllm_core.models import (
     AgentRole,
     Backend,
@@ -40,6 +40,7 @@ from netllm_core.scoring import (
     STICKY_SLACK_S,
     RequestEstimate,
     ScoreCandidate,
+    decision_inputs,
     filter_fit,
     score_candidates,
     sticky_eligible,
@@ -51,16 +52,17 @@ logger = logging.getLogger(__name__)
 CLOUD_IDLE_PROBE_S = 900.0
 # Session keys remembered for cache-warm affinity (LRU).
 SESSION_SERVED_MAX = 4096
-# A peer's heartbeat-reported load is a snapshot up to a heartbeat interval
-# (10 s default) old, re-applied on every refresh until the next one. Our
-# own requests that finished within this window may still be in it.
-PEER_REPORT_LAG_S = 15.0
+# Routing decisions kept for "why did it go there?" (model-state?decisions=N).
+DECISION_HISTORY = 200
 # acquire/release checkpoints kept per backend for mean_concurrency.
 CONCURRENCY_HISTORY = 512
 
 # Defaults; per-pool values come from [routing] config.
 HEALTH_TTL_S = 30.0
 OFFLINE_RETRY_S = 10.0
+# When every match for a request is stopped, look again for an engine that has
+# just started, at most this often.
+STOPPED_RECHECK_S = 1.0
 MAX_FAILURES = 3
 
 
@@ -73,6 +75,9 @@ class _HealthEntry:
     # arithmetic — a wall clock can jump backwards (NTP, sleep/wake) and
     # that must never widen or collapse the health TTL. Published only.
     last_check_epoch_s: float = 0.0
+    # Nothing was listening at the last check (as opposed to an engine that
+    # answered with an error, or was slow).
+    refused: bool = False
 
 
 # Capacity rejections: the backend is healthy but full right now (busy
@@ -85,6 +90,7 @@ _CAPACITY_STATUS = {409, 429, 503, 507}
 # only visible in the message body — match known capacity markers too.
 _CAPACITY_MARKERS = (
     "prefill_memory_exceeded",
+    "memory limit exceeded",
     "memory pressure",
     "is busy",
     "rate limit",
@@ -97,6 +103,28 @@ def is_capacity_error(status_code: int | None, message: str | None) -> bool:
         return True
     msg = (message or "").lower()
     return any(marker in msg for marker in _CAPACITY_MARKERS)
+
+
+# Wording engines use when a prompt is too large for them: over the model's
+# context limit, or more than memory allows right now. Matched in the message
+# because a peer agent re-wraps the engine's reply.
+_TOO_LARGE_MARKERS = (
+    "prefill_memory_exceeded",
+    "prefill memory guard",
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+)
+
+# How long a refused prompt size is remembered. Short, because the limit is
+# often free memory, which comes back.
+TOO_LARGE_TTL_S = 300.0
+
+
+def is_too_large_error(message: str | None) -> bool:
+    """True when an upstream refused this request for its prompt size."""
+    msg = (message or "").lower()
+    return any(marker in msg for marker in _TOO_LARGE_MARKERS)
 
 
 class RouterPool:
@@ -161,10 +189,16 @@ class RouterPool:
         self.scoring = "legacy"
         self.eta_decisions = 0
         self.last_eta_decision: dict[str, Any] | None = None
+        # The latest decisions with the values they were scored on. Only
+        # sizes and rates: never prompt text or session keys.
+        self.eta_history: deque[dict[str, Any]] = deque(maxlen=DECISION_HISTORY)
         # Item 3: ETA picks that kept a conversation's sticky node vs. ones
         # that yielded because it was much slower (full nodes are filtered
         # out by the caps before scoring and never count as either).
         self.sticky_hits = 0
+        # (backend id, served model) -> (prompt tokens refused as too large,
+        # time.monotonic() when that is forgotten).
+        self._too_large: dict[tuple[str, str], tuple[int, float]] = {}
         # Backends benched at once because nothing was listening.
         self.connect_cooldowns: dict[str, int] = {}
         # Set by the agent once its background state loop runs: a stale
@@ -188,9 +222,9 @@ class RouterPool:
         # that count double-counted and went stale between heartbeats (live:
         # a 6-way burst integrated to 18 and learned parallel_eff 10.9).
         self._own_in_flight: dict[str, int] = {}
-        # When our forwarded requests to each peer (by base_url) finished,
-        # to discount them from a lagging heartbeat report.
-        self._own_peer_done: dict[str, deque[float]] = {}
+        # When our requests to each backend (by base_url) finished, to
+        # discount them from a lagging heartbeat or engine-queue report.
+        self._own_done: dict[str, deque[float]] = {}
         # Session key -> backend this router last routed it to (LRU). Where
         # the conversation's prefix cache actually is; selection may run in
         # a worker thread, hence the lock.
@@ -373,14 +407,17 @@ class RouterPool:
         hops. (May briefly under-count others' load; never shows our own
         finished work as a queue, which stacked bursts on the other peer.)"""
         live = self._own_peer_hops.get(base_url, 0)
-        done = self._own_peer_done.get(base_url)
-        recent = 0
-        if done:
-            horizon = time.monotonic() - PEER_REPORT_LAG_S
-            while done and done[0] < horizon:
-                done.popleft()
-            recent = len(done)
-        return max(live, reported - recent)
+        return max(live, reported - self._recently_finished(base_url))
+
+    def _recently_finished(self, base_url: str) -> int:
+        """Our own requests there that a load report may still be counting."""
+        done = self._own_done.get(base_url)
+        if not done:
+            return 0
+        horizon = time.monotonic() - PEER_REPORT_LAG_S
+        # Not pruned here: selection can run in a worker thread while the
+        # event loop appends.
+        return sum(1 for t in tuple(done) if t >= horizon)
 
     def _rebuilt_row(self, backend: Backend) -> Backend | None:
         """The pool's current row for ``backend`` when it is a different
@@ -419,10 +456,10 @@ class RouterPool:
         if backend.id.startswith("peer:"):
             hops = self._own_peer_hops
             hops[backend.base_url] = max(0, hops.get(backend.base_url, 0) - 1)
-            done = self._own_peer_done.get(backend.base_url)
-            if done is None:
-                done = self._own_peer_done[backend.base_url] = deque(maxlen=4096)
-            done.append(time.monotonic())
+        done = self._own_done.get(backend.base_url)
+        if done is None:
+            done = self._own_done[backend.base_url] = deque(maxlen=256)
+        done.append(time.monotonic())
 
     def _conc_tick(self, backend_id: str, in_flight: int, now: float) -> None:
         hist = self._conc.get(backend_id)
@@ -498,6 +535,7 @@ class RouterPool:
             )
         if immediate or entry.failures >= self.max_failures:
             entry.online = False
+            entry.refused = immediate
             # Stamp the trip time so the offline re-probe window
             # (offline_retry_s) counts from now, not the last probe.
             entry.last_check = time.monotonic()
@@ -505,11 +543,74 @@ class RouterPool:
             backend.health.status = "offline"
             backend.health.last_check_epoch_s = entry.last_check_epoch_s
 
+    def _served_key(
+        self, model: str, backend: Backend, exact_model_only: bool
+    ) -> tuple[str, str]:
+        served = self.resolver.upstream_model(
+            model, backend, exact_model_only=exact_model_only
+        )
+        return backend.id, served or model
+
+    def note_too_large(
+        self,
+        backend: Backend,
+        model: str,
+        prompt_tokens: int,
+        *,
+        exact_model_only: bool = False,
+    ) -> None:
+        """``backend`` refused a prompt of this (estimated) size."""
+        if prompt_tokens <= 0:
+            return
+        key = self._served_key(model, backend, exact_model_only)
+        now = time.monotonic()
+        known = self._too_large.get(key)
+        if known is not None and now < known[1]:
+            prompt_tokens = min(prompt_tokens, known[0])
+        self._too_large[key] = (prompt_tokens, now + TOO_LARGE_TTL_S)
+
+    def note_prompt_served(
+        self,
+        backend: Backend,
+        model: str,
+        prompt_tokens: int,
+        *,
+        exact_model_only: bool = False,
+    ) -> None:
+        """A prompt this size worked: forget a refusal it disproves."""
+        if not self._too_large:
+            return
+        key = self._served_key(model, backend, exact_model_only)
+        known = self._too_large.get(key)
+        if known is not None and prompt_tokens >= known[0]:
+            self._too_large.pop(key, None)
+
+    def _without_too_large(
+        self,
+        rows: list[Backend],
+        model: str,
+        estimate: RequestEstimate | None,
+        *,
+        exact_model_only: bool = False,
+    ) -> list[Backend]:
+        """``rows`` minus those that recently refused a prompt this size."""
+        need = estimate.prompt_tokens if estimate is not None else 0
+        if not self._too_large or need <= 0:
+            return rows
+        now = time.monotonic()
+        kept: list[Backend] = []
+        for b in rows:
+            known = self._too_large.get(self._served_key(model, b, exact_model_only))
+            if known is None or now >= known[1] or need < known[0]:
+                kept.append(b)
+        return kept
+
     def mark_success(self, backend: Backend, latency_ms: float | None = None) -> None:
         key = backend.cache_key()
         entry = self._health_cache.setdefault(key, _HealthEntry())
         entry.failures = 0
         entry.online = True
+        entry.refused = False
         entry.last_check = time.monotonic()
         entry.last_check_epoch_s = time.time()
         backend.health.status = "online"
@@ -628,7 +729,11 @@ class RouterPool:
         online = is_online(status)
         now_epoch = time.time()
         self._health_cache[key] = _HealthEntry(
-            last_check=now, online=online, failures=0, last_check_epoch_s=now_epoch
+            last_check=now,
+            online=online,
+            failures=0,
+            last_check_epoch_s=now_epoch,
+            refused=status.get("status") == "offline",
         )
         backend.health.status = status.get("status", "unknown")
         backend.health.http_status = status.get("http_status")
@@ -701,6 +806,39 @@ class RouterPool:
             self._backends, limit=limit, capability=capability
         )
 
+    def stopped_engines(self) -> list[Backend]:
+        """Enabled engines on this machine where nothing is listening and whose
+        models are unknown. They can't be matched to a request, only reported."""
+        return [b for b in self._backends if b.enabled and self._stopped_blind(b)]
+
+    def _stopped_blind(self, backend: Backend) -> bool:
+        # Local only: a cloud row made from the caller's own key has no catalog
+        # either, and one refused connection must not rule it out.
+        if not backend.local or backend.health.models:
+            return False
+        cached = self._health_cache.get(backend.cache_key())
+        return cached is not None and cached.refused
+
+    def _split_by_health(
+        self, rows: list[Backend]
+    ) -> tuple[list[Backend], list[Backend]]:
+        """``(up, last_resort)`` for rows that match a request.
+
+        An unknown catalog means "might serve anything", which is useful for
+        a running engine with no ``/models`` route. For a stopped one it
+        would claim every request, so those are dropped. A stopped engine
+        that is known to have the model stays as the last resort: it may
+        have been refused during a restart that has since finished.
+        """
+        up: list[Backend] = []
+        last_resort: list[Backend] = []
+        for b in rows:
+            if (b.health.status == "online" and b.health.models) or self.is_healthy(b):
+                up.append(b)
+            elif not self._stopped_blind(b):
+                last_resort.append(b)
+        return up, last_resort
+
     def _collect_literal_and_overflow(
         self,
         model: str,
@@ -709,7 +847,11 @@ class RouterPool:
         exact_model_only: bool = False,
         extra_candidates: list[Backend] | None = None,
     ) -> tuple[list[Backend], list[Backend]]:
-        """Return (literal, pool-overflow-only) tiers without probing twice."""
+        """Return (literal, pool-overflow-only) tiers without probing twice.
+
+        Running backends only. With none, ``backends_for_model`` decides what
+        is worth a last try.
+        """
         resolver = self.resolver
         pool_literal = self._pool_literal(model, exact_model_only=exact_model_only)
         searchable = (
@@ -727,6 +869,8 @@ class RouterPool:
             models = b.health.models
             if not models and self.is_healthy(b):
                 models = b.health.models
+            if not models and b.offline_models:
+                continue
             if exact_model_only:
                 if resolver.serves(
                     model,
@@ -756,18 +900,7 @@ class RouterPool:
         literal_ids = {b.id for b in literal}
         overflow = [b for b in overflow if b.id not in literal_ids]
 
-        def _healthy(rows: list[Backend]) -> list[Backend]:
-            if not rows:
-                return []
-            ok: list[Backend] = []
-            for b in rows:
-                if b.health.status == "online" and b.health.models:
-                    ok.append(b)
-                elif self.is_healthy(b):
-                    ok.append(b)
-            return ok or rows
-
-        return _healthy(literal), _healthy(overflow)
+        return self._split_by_health(literal)[0], self._split_by_health(overflow)[0]
 
     def _collect_model_backends(
         self,
@@ -777,47 +910,47 @@ class RouterPool:
         local_only: bool = False,
         exact_model_only: bool = False,
         extra_candidates: list[Backend] | None = None,
-    ) -> list[Backend]:
-        """One phase of request-aware pool candidacy (alias-only or +overflow)."""
+    ) -> tuple[list[Backend], list[Backend]]:
+        """One phase of request-aware pool candidacy (alias-only or +overflow),
+        as ``(up, last_resort)``."""
         resolver = self.resolver
         pool_literal = self._pool_literal(model, exact_model_only=exact_model_only)
         searchable = (
             [*self._backends, *extra_candidates] if extra_candidates else self._backends
         )
 
-        def collect(*, allow_overflow: bool) -> list[Backend]:
-            out: list[Backend] = []
-            for b in searchable:
-                if not b.enabled:
-                    continue
-                if not b.local and not self.allow_remote:
-                    continue
-                if local_only and not b.local:
-                    continue
+        matched: list[Backend] = []
+        reported_stopped: list[Backend] = []
+        group_overflow = allow_pool_overflow and not exact_model_only
+        for b in searchable:
+            if not b.enabled:
+                continue
+            if not b.local and not self.allow_remote:
+                continue
+            if local_only and not b.local:
+                continue
+            models = b.health.models
+            if not models and self.is_healthy(b):
                 models = b.health.models
-                if not models and self.is_healthy(b):
-                    models = b.health.models
-                group_overflow = allow_overflow and not exact_model_only
-                if resolver.serves(
+
+            def serves(catalog: list[str], backend: Backend = b) -> bool:
+                return resolver.serves(
                     model,
-                    b,
-                    served=models,
+                    backend,
+                    served=catalog,
                     allow_group_overflow=group_overflow,
                     pool_literal=pool_literal,
-                ):
-                    out.append(b)
-            return out
+                )
 
-        candidates = collect(allow_overflow=allow_pool_overflow)
-        if not candidates:
-            return []
-        ok: list[Backend] = []
-        for b in candidates:
-            if b.health.status == "online" and b.health.models:
-                ok.append(b)
-            elif self.is_healthy(b):
-                ok.append(b)
-        return ok or candidates
+            if not b.offline_models:
+                if serves(models):
+                    matched.append(b)
+            elif models and serves(models):
+                matched.append(b)
+            elif serves(b.offline_models):
+                reported_stopped.append(b)
+        up, last_resort = self._split_by_health(matched)
+        return up, last_resort + reported_stopped
 
     def backends_for_model(
         self,
@@ -845,29 +978,54 @@ class RouterPool:
             exact_model_only=exact_model_only,
             extra_candidates=extra_candidates,
         )
-        literal = self._collect_model_backends(
-            model, allow_pool_overflow=False, **collect_kw
-        )
-        if literal:
-            return literal
-        overflow = self._collect_model_backends(
-            model, allow_pool_overflow=True, **collect_kw
-        )
-        if overflow:
-            return overflow
-        # Catalogs may be stale (model pulled moments ago) — refresh once and
-        # rematch instead of spraying every backend.
-        for b in self._backends:
-            if b.enabled and b.local:
-                self.is_healthy(b, force_refresh=True)
-        literal = self._collect_model_backends(
-            model, allow_pool_overflow=False, **collect_kw
-        )
-        if literal:
-            return literal
-        return self._collect_model_backends(
-            model, allow_pool_overflow=True, **collect_kw
-        )
+
+        def match() -> tuple[list[Backend], list[Backend]]:
+            # A running pool member beats a stopped engine that lists the
+            # requested name: covering for it is what the pool is for.
+            literal, literal_rest = self._collect_model_backends(
+                model, allow_pool_overflow=False, **collect_kw
+            )
+            if literal:
+                return literal, []
+            overflow, overflow_rest = self._collect_model_backends(
+                model, allow_pool_overflow=True, **collect_kw
+            )
+            return overflow, literal_rest or overflow_rest
+
+        up, last_resort = match()
+        if up:
+            return up
+        if last_resort:
+            # An engine that started since its last check must not wait for
+            # the background refresh while requests go to a stopped one.
+            if not self._recheck_stopped():
+                return last_resort
+        else:
+            # Catalogs may be stale (model pulled moments ago) — refresh once
+            # and rematch instead of spraying every backend.
+            for b in self._backends:
+                if b.enabled and b.local:
+                    self.is_healthy(b, force_refresh=True)
+        up, last_resort = match()
+        return up or last_resort
+
+    def _recheck_stopped(self) -> bool:
+        """Probe local engines that refused their last connection; True when
+        one now answers. A refusal costs about a millisecond, and
+        ``STOPPED_RECHECK_S`` bounds how often an outage pays it."""
+        now = time.monotonic()
+        started = False
+        for b in list(self._backends):
+            cached = self._health_cache.get(b.cache_key())
+            if (
+                b.enabled
+                and b.local
+                and cached is not None
+                and cached.refused
+                and now - cached.last_check >= STOPPED_RECHECK_S
+            ):
+                started = self.is_healthy(b, force_refresh=True) or started
+        return started
 
     def select_backend(
         self,
@@ -902,6 +1060,7 @@ class RouterPool:
                 prefer_provider=prefer_provider,
                 cloud_provider_allowlist=cloud_provider_allowlist,
                 extra_candidates=extra_candidates,
+                estimate=estimate,
             )
             if pooled is not None:
                 return pooled
@@ -949,6 +1108,14 @@ class RouterPool:
             # attempts re-hitting them — walk on to the next candidate
             # (typically a healthy LAN peer) instead.
             all_candidates = [b for b in all_candidates if b.id not in exclude_ids]
+        # A remembered refusal is a guess about now: if it would rule out
+        # everyone, try them anyway.
+        all_candidates = (
+            self._without_too_large(
+                all_candidates, model, estimate, exact_model_only=exact_model_only
+            )
+            or all_candidates
+        )
         if not all_candidates:
             return self._select_capability_pool_fallback(
                 model,
@@ -1135,6 +1302,7 @@ class RouterPool:
                     states=rows,
                     rtt_ms=store.rtt_ms.get(b.id, 0.0),
                     substitute=b.id in substitute_ids,
+                    own_finished=self._recently_finished(b.base_url),
                 )
             )
         return out
@@ -1221,6 +1389,15 @@ class RouterPool:
             "sticky": sticky_id,
             "candidates": {s.backend.id: round(s.eta_s, 3) for s in scored},
         }
+        self.eta_history.append(
+            {
+                **self.last_eta_decision,
+                "at_epoch_s": round(time.time(), 3),
+                "prompt_tokens": estimate.prompt_tokens,
+                "max_tokens": estimate.max_tokens,
+                "inputs": {c.backend.id: decision_inputs(c) for c in inputs},
+            }
+        )
         return pick.backend
 
     def _session_served_by(self, key: str) -> str | None:
@@ -1421,6 +1598,7 @@ class RouterPool:
         prefer_provider: str | None = None,
         cloud_provider_allowlist: frozenset[str] | None = None,
         extra_candidates: list[Backend] | None = None,
+        estimate: RequestEstimate | None = None,
     ) -> Backend | None:
         """``local_spillover`` for ``routing.model_pools`` requests.
 
@@ -1448,6 +1626,10 @@ class RouterPool:
         )
         if not literal and not overflow:
             return None
+        literal_fit = self._without_too_large(literal, model, estimate)
+        overflow_fit = self._without_too_large(overflow, model, estimate)
+        if literal_fit or overflow_fit:
+            literal, overflow = literal_fit, overflow_fit
 
         literal_remotes = [b for b in literal if not b.local]
         if literal_remotes:

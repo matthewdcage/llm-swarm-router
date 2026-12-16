@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import httpx
 import pytest
+from netllm_core.model_state import ModelStateStore
 from netllm_discovery.engine_state import (
+    AUTHORITATIVE_PROVIDERS,
     parse_lmstudio_models,
     parse_ollama_ps,
     parse_omlx_state,
@@ -97,23 +99,119 @@ def test_vllm_models_context() -> None:
     assert rows[0].context_len == 8192
 
 
-def test_omlx_attributes_queue_to_all_and_speed_to_primary() -> None:
-    rows = parse_omlx_state(
-        status={"loaded_models": [{"id": "qwen-4bit"}, "gemma-4bit"]},
-        stats={
-            "primary_model": "qwen-4bit",
-            "avg_prefill_tps": 812.4,
-            "avg_generation_tps": 41.0,
-            "cache_efficiency": 63.0,
+# Captured from the Mac mini's oMLX 0.8.6rc2 on 15 Dec 2026, trimmed to the
+# fields that are read. Two prompts were being prefilled at the time.
+OMLX_STATUS = {
+    "status": "ok",
+    "version": "0.8.6rc2",
+    "models_loaded": 1,
+    "loaded_models": ["Qwen4-35B-A3B-oQ4e-mtp"],
+    "active_requests": 2,
+    "waiting_requests": 0,
+    "cache_efficiency": 82.2,
+    "avg_prefill_tps": 551.1,
+    "avg_generation_tps": 51.1,
+    "model_memory_used": 23535950307,
+    "model_memory_max": 43742802416,
+}
+OMLX_MODELS_STATUS = {
+    "final_ceiling": 43742802416,
+    "current_model_memory": 23535950307,
+    "models": [
+        {"id": "MarkItDown", "loaded": True, "max_context_window": None},
+        {
+            "id": "gemma-4-26b-a4b-it-4bit",
+            "loaded": False,
+            "max_context_window": 32768,
         },
-        activity={"active_requests": 1, "waiting_requests": 2},
+        {
+            "id": "Qwen4-35B-A3B-oQ4e-mtp",
+            "loaded": True,
+            "model_context_length": 1048576,
+            "max_context_window": 132000,
+        },
+    ],
+}
+# The real shape nests everything under active_models; the totals are not at
+# the top level, which is where this used to be read from.
+OMLX_ACTIVITY = {
+    "active_models": {
+        "models": [{"id": "Qwen4-35B-A3B-oQ4e-mtp", "active_requests": 2}],
+        "memory_pressure": {
+            "enabled": True,
+            "current_bytes": 34705601336,
+            "hard_bytes": 41562530263,
+        },
+        "total_active_requests": 2,
+        "total_waiting_requests": 0,
+    }
+}
+QWEN4 = "Qwen4-35B-A3B-oQ4e-mtp"
+GEMMA = "gemma-4-26b-a4b-it-4bit"
+
+
+def test_omlx_reads_the_real_payloads() -> None:
+    rows = parse_omlx_state(
+        status=OMLX_STATUS, activity=OMLX_ACTIVITY, models=OMLX_MODELS_STATUS
     )
+    assert rows is not None
     by = {r.model: r for r in rows}
-    assert by["qwen-4bit"].engine_decode_tps == 41.0
-    assert by["qwen-4bit"].cache_hit_rate == pytest.approx(0.63)
-    assert by["gemma-4bit"].engine_decode_tps is None
-    assert all(r.queue_running == 1 and r.queue_waiting == 2 for r in rows)
-    assert all(r.engine == "omlx" and r.loaded for r in rows)
+    assert by[QWEN4].loaded is True and by[GEMMA].loaded is False
+    # The limit oMLX enforces, not the 1M the model was trained for.
+    assert by[QWEN4].context_len == 132000
+    assert by[QWEN4].engine_decode_tps == 51.1
+    assert by[QWEN4].cache_hit_rate == pytest.approx(0.822)
+    assert by[GEMMA].engine_decode_tps is None, "engine-wide rate, one model's"
+    assert by["MarkItDown"].engine_decode_tps is None, "a helper, not the model"
+    # One queue and one memory pool behind every model.
+    assert all((r.queue_running, r.queue_waiting) == (2, 0) for r in rows)
+    assert all(r.gpu_free_mb == 6539 for r in rows)
+
+
+def test_omlx_active_count_already_includes_the_waiting() -> None:
+    status = {**OMLX_STATUS, "active_requests": 5, "waiting_requests": 3}
+    rows = parse_omlx_state(status=status, models=OMLX_MODELS_STATUS)
+    assert rows and rows[0].queue_depth == 5
+    assert (rows[0].queue_running, rows[0].queue_waiting) == (2, 3)
+
+
+def test_omlx_nothing_loaded_is_an_answer_and_no_list_is_not() -> None:
+    assert parse_omlx_state(status={**OMLX_STATUS, "loaded_models": []}) == []
+    assert parse_omlx_state(activity=OMLX_ACTIVITY) is None
+
+
+def test_omlx_alias_shares_its_models_state() -> None:
+    entry = {**OMLX_MODELS_STATUS["models"][2], "model_alias": "fast"}
+    rows = parse_omlx_state(models={"models": [entry]})
+    assert rows and {r.model: r.loaded for r in rows} == {QWEN4: True, "fast": True}
+
+
+@pytest.mark.asyncio
+async def test_omlx_unload_is_noticed_by_the_next_poll() -> None:
+    """Live: a MacBook's model was unloaded for 11 minutes and both its own
+    agent and the gateway still said ``loaded: true``."""
+    loaded = {"now": True}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer k"
+        if request.url.path == "/api/status":
+            names = [QWEN4] if loaded["now"] else []
+            return httpx.Response(200, json={**OMLX_STATUS, "loaded_models": names})
+        return httpx.Response(404)
+
+    store = ModelStateStore()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        for now in (True, False):
+            loaded["now"] = now
+            rows = await poll_engine_state(
+                "omlx", "http://127.0.0.1:8088/v1", client, api_key="k"
+            )
+            assert rows is not None
+            store.apply_probe(
+                "omlx", rows, authoritative="omlx" in AUTHORITATIVE_PROVIDERS
+            )
+            row = store.get("omlx", QWEN4)
+            assert row is not None and row.loaded is now
 
 
 def test_strata_state() -> None:
@@ -135,7 +233,8 @@ def test_parsers_never_raise(parser, junk) -> None:
 
 
 def test_omlx_and_strata_never_raise() -> None:
-    assert parse_omlx_state("x", 3, None) == []
+    assert parse_omlx_state("x", 3, None) is None
+    assert parse_omlx_state("x", 3, [], {"models": [None, {"id": "a"}]}) == []
     assert parse_strata_state("x", {"data": [None, {"no": "id"}]}) == []
 
 

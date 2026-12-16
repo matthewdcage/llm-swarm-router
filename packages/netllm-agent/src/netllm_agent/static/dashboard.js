@@ -329,6 +329,9 @@ const state = {
   // Set by api() on any 401/403; decides between the token bar and a banner.
   accessDenied: false,
   clusterToken: "",
+  // Config fetched but not yet live. It replaces config/configDraft only in
+  // the same step as a repaint — see adoptIncomingConfig().
+  incomingConfig: null,
   /** True when GET /config differs from last-saved baseline while draft is dirty. */
   configDrift: false,
   lastUpdatedAt: null,
@@ -418,6 +421,30 @@ function updateConfigDriftBanner() {
   }
   if (!state.dirty && state.configDrift) {
     state.configDrift = false;
+  }
+}
+
+/**
+ * Make a fetched config live, unless there are unsaved edits to protect.
+ *
+ * Every control closes over the draft object it was rendered from, so swapping
+ * `state.configDraft` without repainting leaves the controls on screen writing
+ * into an orphan: the choice looks accepted and is never saved. Repaints can
+ * be held back while a dropdown is open, so the swap has to wait with them.
+ * paintPage() is therefore the caller, immediately before it rebuilds the DOM.
+ */
+function adoptIncomingConfig() {
+  const config = state.incomingConfig;
+  if (!config) return;
+  state.incomingConfig = null;
+  if (!state.dirty) {
+    state.config = config;
+    state.configDraft = cloneConfig(config);
+    state.configDrift = false;
+    updateConfigDriftBanner();
+  } else if (state.config && !configSnapshotsEqual(config, state.config)) {
+    state.configDrift = true;
+    updateConfigDriftBanner();
   }
 }
 
@@ -1441,7 +1468,7 @@ function setByPath(obj, path, value) {
 
 /* ---------------- loaders ---------------- */
 
-async function loadCore(deepStatus = false) {
+async function loadCore(deepStatus = false, { background = false } = {}) {
   // Re-derived on every pass: api() sets it again if a route still refuses.
   state.accessDenied = false;
   const statusPath = deepStatus
@@ -1488,15 +1515,20 @@ async function loadCore(deepStatus = false) {
     state.telemetry = null;
   }
   try {
+    const baseline = state.config;
     const config = await api("/netllm/v1/config");
-    if (!state.dirty) {
-      state.config = config;
-      state.configDraft = cloneConfig(config);
-      state.configDrift = false;
-      updateConfigDriftBanner();
-    } else if (state.config && !configSnapshotsEqual(config, state.config)) {
-      state.configDrift = true;
-      updateConfigDriftBanner();
+    const unchanged = configSnapshotsEqual(config, state.config);
+    // A poll that started before a save and finished after it carries the
+    // pre-save config; the next poll brings the current one.
+    const superseded = background && state.config !== baseline;
+    if (background && unchanged && !state.dirty) {
+      // The usual poll: keep the draft the controls on screen already edit.
+      state.incomingConfig = null;
+    } else if (!superseded) {
+      state.incomingConfig = config;
+      // Nothing on screen is bound to a draft yet (first load), or there are
+      // edits to protect: neither has to wait for a repaint.
+      if (!state.config || state.dirty) adoptIncomingConfig();
     }
   } catch (e) {
     warnAdminLimited(
@@ -1587,7 +1619,7 @@ async function unlockWithToken(token) {
   }
   hideAuthBar();
   setBanner("");
-  toast("Unlocked for this tab");
+  showToast("Unlocked for this tab");
 }
 
 // Section key -> default draft object, built by walking a fetched
@@ -2005,6 +2037,8 @@ async function saveConfig() {
     clearPendingSecrets(state.configDraft);
     clearPendingSecrets(submitted);
     state.config = submitted;
+    // Fetched before this save, so out of date now.
+    state.incomingConfig = null;
     // Clean only if nothing changed since the snapshot. Otherwise the newer
     // edit is still unsaved: keep Save enabled instead of losing it.
     markDirty(!configSnapshotsEqual(state.configDraft, submitted));
@@ -2094,11 +2128,11 @@ async function copyText(text, okMessage) {
   }
 }
 
-async function refresh() {
+async function refresh({ background = false } = {}) {
   await loadHealth();
   try {
     await Promise.all([
-      loadCore(true),
+      loadCore(true, { background }),
       loadVersionInfo(),
       loadUpdateCheck(),
       loadConfigSchema(),
@@ -2125,7 +2159,8 @@ async function refresh() {
   // Settled either way — from here on the pages render real (or empty) data
   // rather than the boot placeholder.
   state.firstLoadComplete = true;
-  render();
+  if (background) renderInBackground();
+  else render();
   renderDrainButton();
 }
 
@@ -2154,15 +2189,226 @@ function contentScrollHost() {
   return document.getElementById("page-main");
 }
 
+/* ---------------- repainting without interrupting the user ----------------
+ *
+ * Every page is rebuilt from scratch on each repaint, and pollers repaint on a
+ * timer. Removing an open <select> from the document closes its popup, so a
+ * list that took longer to read than the poll interval shut in the user's face
+ * every 5 seconds. Two entry points, and pages never need to think about it:
+ *
+ *   render()              something the user did. Repaints now — unless a
+ *                         dropdown is open on the page, whoever asked.
+ *   renderInBackground()  a timer, or data that arrived on its own. Also waits
+ *                         for text being typed and for an open sheet, and puts
+ *                         focus, caret and half-typed text back afterwards.
+ *
+ * Neither ever drops a repaint: what cannot run now is queued, and
+ * flushQueuedRender() runs it once the control is released. A control can only
+ * hold a page for so long (the limits below), whatever the browser reports; a
+ * sheet holds it until closed, since it covers the page anyway.
+ */
+
+/** Longest a dropdown may hold back repaints, however it is reported. */
+const PICKER_HOLD_MAX_MS = 5 * 60 * 1000;
+/** The same without `:open`, where a dismissed dropdown can go unnoticed. */
+const PICKER_HOLD_MAX_GUESSED_MS = 60 * 1000;
+/** How long after the last keystroke a text field still counts as in use. */
+const TEXT_HOLD_MS = 2000;
+/** A <datalist> popup is invisible to script; scrolling it sends no events. */
+const DATALIST_HOLD_MS = 60 * 1000;
+const RENDER_QUEUE_TICK_MS = 100;
+/** Quiet time after a dropdown closes: `change` may follow the close. */
+const PICKER_SETTLE_MS = 200;
+
+const TEXT_CONTROL =
+  'textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="range"])';
+const FOCUSABLE_CONTROL =
+  'button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])';
+
+/** Selector for an open dropdown, or "" where the browser has no `:open`. */
+const OPEN_PICKER_SELECTOR = (() => {
+  try {
+    return CSS.supports("selector(select:open)") ? "select:open, input:open" : "";
+  } catch {
+    return "";
+  }
+})();
+
+const interaction = {
+  // Dropdown the last gesture probably opened; used only without `:open`.
+  guessed: null,
+  // Dropdown that has just delivered its value: no longer a reason to wait.
+  settled: null,
+  // { node, since } of the open dropdown, and when the last one closed.
+  picker: null,
+  pickerClosedAt: -Infinity,
+  textAt: -Infinity,
+  composing: false,
+  // Fields typed into since they were rendered.
+  edited: new WeakSet(),
+};
+
+/** "" | "background" | "user" — who is waiting for a repaint. */
+let queuedRender = "";
+let queuedRenderTimer = null;
+
+/** Document-level listeners, so a control added later is covered as well. */
+function trackPageInteraction() {
+  const on = (type, handler) => document.addEventListener(type, handler, true);
+  const isSelect = (node) => !!node && node.tagName === "SELECT" && !node.disabled;
+
+  // mousedown, not pointerdown: a touch drag that starts on a select scrolls
+  // the page and never opens it, and only a real tap synthesizes mousedown.
+  on("mousedown", (e) => {
+    interaction.textAt = performance.now();
+    interaction.settled = null;
+    const target = e.target && e.target.closest ? e.target.closest("select") : null;
+    const reopening = isSelect(target) && interaction.guessed !== target;
+    interaction.guessed = reopening ? target : null;
+  });
+  on("keydown", (e) => {
+    interaction.textAt = performance.now();
+    interaction.settled = null;
+    if (!isSelect(e.target)) return;
+    if ([" ", "ArrowDown", "ArrowUp", "F4"].includes(e.key)) {
+      interaction.guessed = e.target;
+    } else if (["Enter", "Escape", "Tab"].includes(e.key)) {
+      interaction.guessed = null;
+    }
+  });
+  on("change", (e) => {
+    interaction.guessed = null;
+    if (isSelect(e.target)) interaction.settled = e.target;
+  });
+  on("focusout", () => {
+    interaction.guessed = null;
+    interaction.composing = false;
+  });
+  on("input", (e) => {
+    interaction.textAt = performance.now();
+    if (e.target && e.target.matches && e.target.matches(TEXT_CONTROL)) {
+      interaction.edited.add(e.target);
+    }
+  });
+  on("compositionstart", () => {
+    interaction.composing = true;
+  });
+  on("compositionend", () => {
+    interaction.composing = false;
+  });
+}
+
+/** The open dropdown inside `root`, or null. */
+function openPicker(root) {
+  const guessed = interaction.guessed;
+  let node = null;
+  if (OPEN_PICKER_SELECTOR) {
+    node = root.querySelector(OPEN_PICKER_SELECTOR);
+  } else if (guessed && root.contains(guessed)) {
+    node = guessed;
+  }
+  if (node === interaction.settled) node = null;
+  if (!node) {
+    if (interaction.picker) interaction.pickerClosedAt = performance.now();
+    interaction.picker = null;
+    return null;
+  }
+  if (!interaction.picker || interaction.picker.node !== node) {
+    interaction.picker = { node, since: performance.now() };
+  }
+  const limit = OPEN_PICKER_SELECTOR ? PICKER_HOLD_MAX_MS : PICKER_HOLD_MAX_GUESSED_MS;
+  return performance.now() - interaction.picker.since < limit ? node : null;
+}
+
+/** True while the focused text field in `root` is in active use. */
+function textEntryActive(root) {
+  const field = document.activeElement;
+  if (!field || !root.contains(field) || !field.matches(TEXT_CONTROL)) return false;
+  const limit =
+    interaction.composing || field.getAttribute("list") ? DATALIST_HOLD_MS : TEXT_HOLD_MS;
+  return performance.now() - interaction.textAt < limit;
+}
+
+function sheetIsOpen() {
+  const host = document.getElementById("sheet-host");
+  return !!host && !host.hidden;
+}
+
+function renderMustWait(root, background) {
+  if (openPicker(root)) return true;
+  if (!background) return false;
+  return (
+    performance.now() - interaction.pickerClosedAt < PICKER_SETTLE_MS ||
+    sheetIsOpen() ||
+    textEntryActive(root)
+  );
+}
+
+function activePageKey() {
+  return PAGE_RENDERERS[state.page] ? state.page : "overview";
+}
+
+function activePageRoot() {
+  return document.getElementById(`page-${activePageKey()}`);
+}
+
+/** Repaint the active page. See the section comment for when it waits. */
 function render() {
-  const key = PAGE_RENDERERS[state.page] ? state.page : "overview";
-  const root = document.getElementById(`page-${key}`);
+  requestRender(false);
+}
+
+/** Repaint for a timer or unsolicited data, without disturbing the user. */
+function renderInBackground() {
+  requestRender(true);
+}
+
+function requestRender(background) {
+  const root = activePageRoot();
   if (!root) return;
+  if (!renderMustWait(root, background)) {
+    paintPage(root, background);
+    return;
+  }
+  // A user's request outranks a timer's: it must not come back as one that
+  // also waits for typing, or that restores text the user chose to discard.
+  if (!background || !queuedRender) queuedRender = background ? "background" : "user";
+  if (!queuedRenderTimer) {
+    queuedRenderTimer = setInterval(flushQueuedRender, RENDER_QUEUE_TICK_MS);
+  }
+  // The page body waits; the header, badges and counts do not have to.
+  if (state.firstLoadComplete) updateStatusLine();
+}
+
+function flushQueuedRender() {
+  const background = queuedRender === "background";
+  const root = activePageRoot();
+  if (!queuedRender || !root) {
+    clearQueuedRender();
+    return;
+  }
+  if (renderMustWait(root, background)) return;
+  // For a queued user repaint too: see PICKER_SETTLE_MS.
+  if (performance.now() - interaction.pickerClosedAt < PICKER_SETTLE_MS) return;
+  paintPage(root, background);
+}
+
+function clearQueuedRender() {
+  queuedRender = "";
+  if (queuedRenderTimer) clearInterval(queuedRenderTimer);
+  queuedRenderTimer = null;
+}
+
+/** Rebuild the active page now. Only requestRender/flushQueuedRender call it. */
+function paintPage(root, background) {
+  clearQueuedRender();
+  // A sheet edits draft objects that belong to the current config, so the swap
+  // waits for it to close even when the page behind it repaints.
+  if (!sheetIsOpen()) adoptIncomingConfig();
   const scrollHost = contentScrollHost();
-  // render() rebuilds the active page on every metrics poll. Clearing
-  // `root.textContent` replaces the subtree and the browser resets the main
-  // scroll position unless we put it back.
+  // Clearing `root.textContent` replaces the subtree and the browser resets
+  // the main scroll position unless we put it back.
   const scrollTop = scrollHost ? scrollHost.scrollTop : 0;
+  const controls = captureControls(root, background);
   root.textContent = "";
   if (!state.firstLoadComplete) {
     // Deliberately before updateStatusLine(): the header keeps its neutral
@@ -2172,13 +2418,120 @@ function render() {
     return;
   }
   try {
-    PAGE_RENDERERS[key](root);
+    PAGE_RENDERERS[activePageKey()](root);
   } catch (e) {
-    console.error(`page "${key}" failed to render`, e);
+    console.error(`page "${activePageKey()}" failed to render`, e);
     root.appendChild(textEl("p", "empty", `This page failed to render: ${e.message}`));
   }
+  restoreControls(root, controls);
   if (scrollHost) scrollHost.scrollTop = scrollTop;
   updateStatusLine();
+}
+
+/**
+ * What a control is, independent of the node: generated ids carry a counter
+ * that changes on every render, so it is stripped.
+ */
+function controlKey(node) {
+  const field = node.closest(".field");
+  const label = field ? field.querySelector(".field-label") : null;
+  return [
+    node.tagName,
+    node.getAttribute("type") || "",
+    (node.id || "").replace(/-\d+$/, ""),
+    node.getAttribute("aria-label") || "",
+    node.getAttribute("placeholder") || "",
+    label ? label.textContent : "",
+    node.tagName === "BUTTON" || node.tagName === "A" ? node.textContent : "",
+  ].join("\u0000");
+}
+
+/** Which row a repeated control sits in; digits dropped, since metrics move. */
+function controlContext(node) {
+  const row = node.closest(".table-row, .inset, details, .panel");
+  return row ? row.textContent.replace(/[\d.]+/g, "") : "";
+}
+
+function controlValue(node) {
+  if (node.type === "checkbox" || node.type === "radio") return String(node.checked);
+  return typeof node.value === "string" ? node.value.trim() : "";
+}
+
+/** Identities to match a control by, strictest first. */
+const CONTROL_IDENTITIES = [
+  (node) => [controlKey(node), controlContext(node), controlValue(node)].join("\u0001"),
+  (node) => [controlKey(node), controlContext(node)].join("\u0001"),
+  (node) => controlKey(node),
+];
+
+/** Remember the focused control, and (in background) text not yet committed. */
+function captureControls(root, background) {
+  const focused = document.activeElement;
+  const wanted = [];
+  const all = [...root.querySelectorAll(FOCUSABLE_CONTROL)];
+  all.forEach((node) => {
+    const typed = background && interaction.edited.has(node);
+    if (node !== focused && !typed) return;
+    let caret = null;
+    try {
+      caret = [node.selectionStart, node.selectionEnd, node.selectionDirection];
+    } catch {
+      /* number, checkbox, …: no text selection */
+    }
+    wanted.push({
+      focused: node === focused,
+      // Never log or persist this: it can be a half-typed key.
+      text: typed ? node.value : null,
+      caret: caret && typeof caret[0] === "number" ? caret : null,
+      places: CONTROL_IDENTITIES.map((identify) => {
+        const id = identify(node);
+        const peers = all.filter((other) => identify(other) === id);
+        return { id, index: peers.indexOf(node), count: peers.length };
+      }),
+    });
+  });
+  return wanted;
+}
+
+/**
+ * The control in the new DOM that stands for a captured one, or null.
+ *
+ * Landing in the wrong row is worse than losing focus — the next keystroke
+ * would edit someone else's URL — so any doubt (a different number of
+ * candidates, or only the bare key to go on among several) means null.
+ */
+function findControl(all, places) {
+  for (let i = 0; i < CONTROL_IDENTITIES.length; i += 1) {
+    const { id, index, count } = places[i];
+    const peers = all.filter((node) => CONTROL_IDENTITIES[i](node) === id);
+    const keyOnly = i === CONTROL_IDENTITIES.length - 1;
+    if (peers.length === count && (!keyOnly || count === 1)) return peers[index];
+  }
+  return null;
+}
+
+function restoreControls(root, wanted) {
+  if (!wanted.length) return;
+  const all = [...root.querySelectorAll(FOCUSABLE_CONTROL)];
+  // Resolve everything first: putting text back changes controlValue().
+  const found = wanted.map((item) => findControl(all, item.places));
+  wanted.forEach((item, i) => {
+    const node = found[i];
+    if (!node) return;
+    if (item.text !== null) {
+      if (node.value !== item.text) node.value = item.text;
+      interaction.edited.add(node);
+    }
+    if (!item.focused || node.disabled) return;
+    node.focus({ preventScroll: true });
+    if (item.caret) {
+      try {
+        node.setSelectionRange(...item.caret);
+      } catch {
+        /* the control changed type */
+      }
+    }
+  });
 }
 
 function navigate(page) {
@@ -2229,8 +2582,12 @@ function startMetricsPolling() {
   state.pollTimer = setInterval(async () => {
     if (!visible() || !pageUsesMetrics(state.page)) return;
     try {
-      await Promise.all([loadHealth(), loadCore(false), loadTelemetry(true)]);
-      render();
+      await Promise.all([
+        loadHealth(),
+        loadCore(false, { background: true }),
+        loadTelemetry(true),
+      ]);
+      renderInBackground();
     } catch {
       /* transient; the badge already reflects health */
     }
@@ -2269,7 +2626,7 @@ function startLogsPolling() {
   state.logsPollTimer = setInterval(async () => {
     if (!visible() || state.page !== "logs") return;
     await loadLogs();
-    render();
+    renderInBackground();
   }, 10000);
 }
 
@@ -2284,7 +2641,7 @@ function startUpdatePolling() {
   state.updatePollTimer = setInterval(() => {
     if (!visible()) return;
     loadUpdateCheck().then(() => {
-      if (state.page === "preferences") render();
+      if (state.page === "preferences") renderInBackground();
     });
   }, 3600000);
 }
@@ -2322,6 +2679,7 @@ function storedTheme() {
 /* ---------------- wiring ---------------- */
 
 function wireChrome() {
+  trackPageInteraction();
   document.querySelectorAll(".nav-item").forEach((item) => {
     item.addEventListener("click", () => navigate(item.dataset.page));
   });
@@ -2363,11 +2721,15 @@ function wireChrome() {
 
   document.addEventListener("visibilitychange", () => {
     if (visible() && pageUsesMetrics(state.page)) {
-      Promise.all([loadHealth(), loadCore(false), loadTelemetry(true)])
-        .then(() => render())
-        .catch(() => refresh());
+      Promise.all([
+        loadHealth(),
+        loadCore(false, { background: true }),
+        loadTelemetry(true),
+      ])
+        .then(() => renderInBackground())
+        .catch(() => refresh({ background: true }));
     } else if (visible()) {
-      refresh();
+      refresh({ background: true });
     }
   });
 }
