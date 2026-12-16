@@ -200,6 +200,9 @@ class ScoreCandidate:
     # This router's own requests here that finished so recently that the
     # reported engine queue may still count them.
     own_finished: int = 0
+    # Seconds until this backend has read the prompts this router already
+    # sent it (prefill_line.PrefillLines).
+    prefill_wait_s: float = 0.0
 
 
 @dataclass
@@ -379,6 +382,8 @@ def decision_inputs(cand: ScoreCandidate) -> dict[str, Any]:
     """What the scorer knew about this candidate, for the decision history."""
     state = _best_state(cand)
     out: dict[str, Any] = {"ahead": _ahead(cand), "rtt_ms": round(cand.rtt_ms, 1)}
+    if cand.prefill_wait_s:
+        out["prefill_wait_s"] = round(cand.prefill_wait_s, 1)
     if state is not None:
         for name in (
             "loaded",
@@ -494,12 +499,15 @@ def score_candidates(
         full_service_s = full_prompt / prefill_tps + decode_s
         own_s = prefill_s + decode_s
         # Contention, counted once: speeds are single-stream rates and the
-        # backlog shares the engine's effective parallel slots.
-        queue_s = (
+        # backlog shares the engine's effective parallel slots. Those slots
+        # are learned from decode rates, and prompts are read one at a time,
+        # so never less than the prompts already waiting to be read.
+        queue_s = max(
             shared_service_s(
                 _ahead(cand), own_s, full_service_s, effective_parallel(cand)
             )
-            - own_s
+            - own_s,
+            cand.prefill_wait_s,
         )
 
         cold_s = 0.0
