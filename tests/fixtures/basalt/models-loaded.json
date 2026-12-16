@@ -1,0 +1,19 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "Qwen4-35B-A3B-Basalt-MXFP8",
+      "object": "model",
+      "created": 1797415177,
+      "owned_by": "basalt",
+      "source": "preset",
+      "status": {
+        "value": "loaded"
+      },
+      "asleep": false,
+      "meta": {
+        "n_ctx": 262144
+      }
+    }
+  ]
+}

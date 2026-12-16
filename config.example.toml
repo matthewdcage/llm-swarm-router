@@ -41,7 +41,7 @@ advertise = true
 # freetoken (FreeToken `ft serve`, :1919) rejects `response_format`; netllm
 # forwards request bodies verbatim, so clients must not send it there.
 # netllm:generated:begin:local-provider-ids
-providers = ["omlx", "ollama", "lmstudio", "vllm", "freetoken", "strata"]
+providers = ["omlx", "ollama", "lmstudio", "vllm", "freetoken", "strata", "basalt"]
 # netllm:generated:end:local-provider-ids
 custom_endpoints = []
 # Base URLs discovery must never register — e.g. an unrelated service squatting

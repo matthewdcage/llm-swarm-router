@@ -164,6 +164,20 @@ LOCAL_PROVIDERS: dict[str, LocalProviderSpec] = {
         api_key_env="STRATA_API_KEY",
         offline_hint="start Strata (see docs/strata-integration.md)",
     ),
+    # Basalt (jesdga): OpenAI + Anthropic compatible runtime for .basalt packs
+    # (`basalt serve MODEL.basalt`). Default :8080 overlaps Strata and oMLX --
+    # identity is fingerprinted off the /health `service: "basalt"` field, and
+    # linux-only keeps darwin init from enabling a scanner that can never match.
+    "basalt": LocalProviderSpec(
+        id="basalt",
+        display_name="Basalt",
+        short_label="Basalt",
+        default_ports=(8080,),
+        platforms=("linux",),
+        port_env="BASALT_PORT",
+        api_key_env="BASALT_API_KEY",
+        offline_hint="run [cyan]basalt serve MODEL.basalt[/] (or start basalt.service)",
+    ),
 }
 
 # `custom` is not a discoverable provider -- it has no ports, no probe and no

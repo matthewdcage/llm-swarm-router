@@ -19,6 +19,7 @@ from netllm_core.local_providers import (
 )
 from netllm_core.models import Backend, BackendHealth, NetllmConfig, infer_api_format
 
+from netllm_discovery.basalt import fetch_basalt_loaded, probe_basalt_identity
 from netllm_discovery.strata import (
     fetch_strata_loaded,
     parse_strata_models_payload,
@@ -256,12 +257,17 @@ async def _classify_provider_at_url(
     enabled: set[str],
     config: NetllmConfig,
 ) -> str | None:
-    """Disambiguate oMLX vs Strata (both default to :8080)."""
+    """Disambiguate oMLX vs Strata vs Basalt (all can default to :8080)."""
     key_strata = resolve_api_key_for_url(base_url, "strata", config)
     if "strata" in enabled and await probe_strata_identity(
         base_url, client, api_key=key_strata or None
     ):
         return "strata"
+    key_basalt = resolve_api_key_for_url(base_url, "basalt", config)
+    if "basalt" in enabled and await probe_basalt_identity(
+        base_url, client, api_key=key_basalt or None
+    ):
+        return "basalt"
     if "omlx" in enabled and await _probe_omlx_identity(base_url, client):
         return "omlx"
     return None
@@ -296,6 +302,36 @@ async def _enrich_strata_probe(
     return result
 
 
+async def _enrich_basalt_probe(
+    base_url: str,
+    client: httpx.AsyncClient,
+    api_key: str,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Basalt's /v1/models is OpenAI-shaped; reuse the Strata parser for ids."""
+    models_url = base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        resp = await client.get(models_url, headers=headers, timeout=5.0)
+        if resp.status_code == 200:
+            body = resp.json()
+            if isinstance(body, dict):
+                ids, loaded = parse_strata_models_payload(body)
+                if ids:
+                    result = {
+                        **result,
+                        "models": ids,
+                        "model_count": len(ids),
+                    }
+                result = {**result, "engine_loaded": loaded}
+    except Exception:
+        pass
+    health_loaded = await fetch_basalt_loaded(base_url, client, api_key=api_key or None)
+    if health_loaded is not None:
+        result = {**result, "engine_loaded": health_loaded}
+    return result
+
+
 async def _probe_url(
     base_url: str,
     client: httpx.AsyncClient,
@@ -309,6 +345,8 @@ async def _probe_url(
         return None
     if provider_id == "strata":
         result = await _enrich_strata_probe(base_url, client, api_key, result)
+    elif provider_id == "basalt":
+        result = await _enrich_basalt_probe(base_url, client, api_key, result)
     if not diagnose:
         # Routine scans must stay read-only: the 1-token inference test
         # forces the provider to LOAD a chat model, which on a
