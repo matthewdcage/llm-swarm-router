@@ -49,6 +49,16 @@ class CloudProviderSpec:
     Phase 4 because all six were byte-identical to the default arm.
     """
 
+    api_key_prefix: str = ""
+    """What every one of this provider's API keys starts with, when the vendor
+    documents one that identifies it.
+
+    Used to decide whether a key of unknown origin is this provider's
+    (``cloud_credentials.looks_like_provider_key``). Leave empty for a vendor
+    whose keys carry no distinctive prefix: such a provider is then reachable
+    with a configured key only, never with a caller's.
+    """
+
     def resolved_keychain_account(self) -> str:
         return self.keychain_account or f"{self.id}_api_key"
 
@@ -121,6 +131,7 @@ CLOUD_PROVIDERS: dict[CloudProviderId, CloudProviderSpec] = {
         },
         auth_modes=("api_key",),
         api_key_env="OPENAI_API_KEY",
+        api_key_prefix="sk-",
         default_api_format="openai",
         models_endpoint=True,
         static_models=("gpt-5.6", "gpt-5.3-codex"),
@@ -138,6 +149,7 @@ CLOUD_PROVIDERS: dict[CloudProviderId, CloudProviderSpec] = {
         },
         auth_modes=("api_key", "plan_token"),
         api_key_env="ANTHROPIC_API_KEY",
+        api_key_prefix="sk-ant-",
         default_api_format="anthropic",
         models_endpoint=True,
         static_models=("claude-opus-4-7", "claude-sonnet-4-6"),
@@ -159,6 +171,7 @@ CLOUD_PROVIDERS: dict[CloudProviderId, CloudProviderSpec] = {
         },
         auth_modes=("api_key", "oauth_pkce"),
         api_key_env="OPENROUTER_API_KEY",
+        api_key_prefix="sk-or-",
         default_api_format="openai",
         models_endpoint=True,
         static_models=(),

@@ -39,6 +39,9 @@ Copy [`templates/cloud-provider.md`](templates/cloud-provider.md) into
 - **`api_key_env` must be `<ID>_API_KEY`.** The macOS app derives that name
   in degraded mode (`KeychainStore.CloudKeyEnv.defaultEnvVar`); a deviation
   would inject the key under a variable nothing reads.
+- **`api_key_prefix`** only if the vendor documents a prefix that identifies
+  its keys (`sk-ant-`, `sk-or-`). It keeps a key of unknown origin away from
+  the wrong vendor; the longest match wins. Leave it empty otherwise.
 - **`keychain_account` stays empty** unless you genuinely need to deviate —
   the convention `<id>_api_key` is what let Phase 4 delete six identical
   switch cases from `KeychainStore.swift`.

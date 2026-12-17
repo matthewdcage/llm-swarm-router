@@ -222,12 +222,12 @@ class MessagesSurfaceMixin:
         payload: dict[str, Any],
         model: str,
         headers: Mapping[str, str],
-        fallback_api_key: str,
+        anthropic_key: str,
         *,
         exact_model_only: bool = False,
     ) -> dict[str, Any]:
         if backend.api_format == "anthropic":
-            key = backend.resolve_api_key() or fallback_api_key
+            key = self._anthropic_row_key(backend, headers, anthropic_key)
             if not key:
                 raise AnthropicUpstreamError(
                     "ANTHROPIC_API_KEY required", status_code=401
@@ -259,12 +259,12 @@ class MessagesSurfaceMixin:
         payload: dict[str, Any],
         model: str,
         headers: Mapping[str, str],
-        fallback_api_key: str,
+        anthropic_key: str,
         *,
         exact_model_only: bool = False,
     ) -> AsyncIterator[str]:
         if backend.api_format == "anthropic":
-            key = backend.resolve_api_key() or fallback_api_key
+            key = self._anthropic_row_key(backend, headers, anthropic_key)
             if not key:
                 raise AnthropicUpstreamError(
                     "ANTHROPIC_API_KEY required", status_code=401

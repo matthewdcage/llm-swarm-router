@@ -8,8 +8,6 @@ default port 8080.
 
 from __future__ import annotations
 
-from typing import Any
-
 import httpx
 
 from netllm_discovery.strata import service_root_from_v1_base

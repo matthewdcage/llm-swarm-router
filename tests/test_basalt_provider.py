@@ -123,7 +123,11 @@ async def test_classify_prefers_basalt_over_strata_on_shared_port() -> None:
             (),
             {
                 "status_code": 200,
-                "json": lambda self: {"status": "ok", "loaded": True, "service": "basalt"},
+                "json": lambda self: {
+                    "status": "ok",
+                    "loaded": True,
+                    "service": "basalt",
+                },
             },
         )()
     )

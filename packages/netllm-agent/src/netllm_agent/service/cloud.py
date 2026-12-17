@@ -12,6 +12,11 @@ from collections.abc import Mapping
 from typing import Any
 
 import httpx
+from netllm_core.cloud_credentials import (
+    cloud_provider_for_url,
+    is_mesh_credential,
+    is_usable_provider_key,
+)
 from netllm_core.cloud_providers import get_provider_spec
 from netllm_core.models import (
     ANTHROPIC_CLOUD_BASE_URL,
@@ -19,7 +24,6 @@ from netllm_core.models import (
     Backend,
     BackendHealth,
 )
-from netllm_core.source_identity import is_netllm_placeholder_key
 
 __all__ = ["LEGACY_CLOUD_BACKEND_IDS", "CloudMixin"]
 
@@ -35,27 +39,66 @@ LEGACY_CLOUD_BACKEND_IDS = frozenset({"openai-cloud", "anthropic-cloud"})
 class CloudMixin:
     """Cloud credentials, legacy request-scoped rows, provider materialization."""
 
-    @staticmethod
-    def _anthropic_api_key(headers: Mapping[str, str]) -> str:
-        key = headers.get("x-api-key", "")
-        if key and not is_netllm_placeholder_key(key):
-            return key
-        env_key = os.environ.get("ANTHROPIC_API_KEY", "")
-        if env_key and not is_netllm_placeholder_key(env_key):
-            return env_key
+    def _legacy_cloud_route_open(self, provider_id: str) -> bool:
+        """Whether config lets the legacy env/header key path run at all.
+
+        No ``[cloud.providers.<id>]`` entry means yes, as it always has. An
+        entry with ``enabled = false`` is the operator switching the provider
+        off, and that covers every road to it, not just the configured row.
+        """
+        cloud_cfg = self.config.cloud
+        provider_cfg = cloud_cfg.providers.get(provider_id)
+        return cloud_cfg.enabled and (provider_cfg is None or provider_cfg.enabled)
+
+    def _genuine_provider_key(self, provider_id: str, *candidates: str) -> str:
+        """The first candidate that is really ``provider_id``'s key, or "".
+
+        Callers send tokens that mean something here and nothing to a vendor
+        (the cluster token, a source key, "local-dev"). Those must fall
+        through to the next candidate, never be forwarded.
+        """
+        for key in candidates:
+            if is_usable_provider_key(self.config, provider_id, key):
+                return key
         return ""
 
-    @staticmethod
-    def _openai_api_key(headers: Mapping[str, str]) -> str:
+    def _anthropic_api_key(self, headers: Mapping[str, str]) -> str:
+        return self._genuine_provider_key(
+            "anthropic",
+            headers.get("x-api-key", "").strip(),
+            os.environ.get("ANTHROPIC_API_KEY", ""),
+        )
+
+    def _openai_api_key(self, headers: Mapping[str, str]) -> str:
         auth = headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            token = auth[7:].strip()
-            if token and not is_netllm_placeholder_key(token):
-                return token
-        env_key = os.environ.get("OPENAI_API_KEY", "")
-        if env_key and not is_netllm_placeholder_key(env_key):
-            return env_key
-        return ""
+        bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        return self._genuine_provider_key(
+            "openai", bearer, os.environ.get("OPENAI_API_KEY", "")
+        )
+
+    def _anthropic_row_key(
+        self, backend: Backend, headers: Mapping[str, str], anthropic_key: str
+    ) -> str:
+        """The key for one anthropic-format row, "" when there is none to use.
+
+        A row with its own key uses it. A keyless one borrows the caller's,
+        which is only safe when the row's owner is the party that key is for:
+
+        - a cloud vendor gets ``anthropic_key`` (already vetted by
+          ``_anthropic_api_key``) if it *is* Anthropic, and nothing otherwise;
+        - a hand-configured server checks callers itself, so it still gets
+          whatever the caller sent, short of the mesh's own credentials.
+        """
+        key = backend.resolve_api_key()
+        if key:
+            return key
+        provider_id = backend.cloud_provider or cloud_provider_for_url(backend.base_url)
+        if provider_id:
+            return anthropic_key if provider_id == "anthropic" else ""
+        caller_key = headers.get("x-api-key", "").strip()
+        if caller_key and not is_mesh_credential(self.config, caller_key):
+            return caller_key
+        return anthropic_key
 
     @staticmethod
     def _anthropic_default_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -80,7 +123,9 @@ class CloudMixin:
         are server-owned config, so they stay pooled via
         _materialize_cloud_provider_backends.
         """
-        if not self.config.cloud.enabled or not api_key:
+        if not self._legacy_cloud_route_open("openai"):
+            return []
+        if not is_usable_provider_key(self.config, "openai", api_key):
             return []
         cloud_url = OPENAI_CLOUD_BASE_URL.rstrip("/")
         if any(
@@ -107,9 +152,9 @@ class CloudMixin:
     def _legacy_anthropic_cloud_backend(self, api_key: str) -> list[Backend]:
         """Request-scoped Anthropic cloud row — see
         _legacy_openai_cloud_backend for why this is not pooled."""
-        if not self.config.cloud.enabled:
+        if not self._legacy_cloud_route_open("anthropic"):
             return []
-        if not api_key or is_netllm_placeholder_key(api_key):
+        if not is_usable_provider_key(self.config, "anthropic", api_key):
             return []
         if any(b.api_format == "anthropic" for b in self.pool.backends):
             return []
@@ -173,6 +218,10 @@ class CloudMixin:
                 # ANTHROPIC_API_KEY. Unofficial for third-party routers —
                 # documented by Anthropic for Claude Code CI only.
                 api_key = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+            if is_mesh_credential(self.config, api_key):
+                # OPENAI_API_KEY=netllm-local is this router's own client
+                # wiring; inheriting it does not give the vendor a key (F-60).
+                continue
             if not api_key and provider_cfg.auth in ("api_key", "plan_token"):
                 # Enabled but keyless: keep it out of the routable pool
                 # rather than injecting a backend guaranteed to 401. The
@@ -287,6 +336,8 @@ class CloudMixin:
                 else ""
             )
         api_key = api_key or os.environ.get(spec.api_key_env, "")
+        if is_mesh_credential(self.config, api_key):
+            api_key = ""
 
         def static_payload(status: str, detail: str | None = None) -> dict[str, Any]:
             return {

@@ -167,21 +167,23 @@ def test_f45_anthropic_env_fallback_rejects_placeholder(
 ) -> None:
     """F-45: a netllm-* placeholder in ANTHROPIC_API_KEY must never be
     forwarded upstream, mirroring the OpenAI twin."""
+    service = AgentService(NetllmConfig())
     monkeypatch.setenv("ANTHROPIC_API_KEY", "netllm-local")
-    assert AgentService._anthropic_api_key({}) == ""
+    assert service._anthropic_api_key({}) == ""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "netllm-claude-code.s3cret")
-    assert AgentService._anthropic_api_key({}) == ""
+    assert service._anthropic_api_key({}) == ""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-real")
-    assert AgentService._anthropic_api_key({}) == "sk-ant-real"
+    assert service._anthropic_api_key({}) == "sk-ant-real"
 
 
 def test_f45_openai_env_fallback_rejects_placeholder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    service = AgentService(NetllmConfig())
     monkeypatch.setenv("OPENAI_API_KEY", "netllm-local")
-    assert AgentService._openai_api_key({}) == ""
+    assert service._openai_api_key({}) == ""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-real")
-    assert AgentService._openai_api_key({}) == "sk-real"
+    assert service._openai_api_key({}) == "sk-real"
 
 
 # ---------------------------------------------------------------------------

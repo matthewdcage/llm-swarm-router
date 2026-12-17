@@ -312,6 +312,10 @@ fallback_enabled = true
 # working and is only warned about, because failover that has been serving
 # requests for months must not stop because this release grew a field.
 #
+# `enabled = false` on openai or anthropic also stops the older route that
+# uses OPENAI_API_KEY / ANTHROPIC_API_KEY, or a genuine key sent by a client,
+# without any entry here. Leaving the entry out keeps that route available.
+#
 # [cloud.providers.moonshot]
 # enabled = true
 # region = "global"        # or "cn"

@@ -243,7 +243,7 @@ curl -s http://127.0.0.1:11400/v1/chat/completions \
 
 ## Cloud failover (optional)
 
-When no local backend serves a model, netllm can route to a cloud backend if a **real** API key is available (environment variable, config, or macOS Keychain via the menubar app). The placeholder `netllm-local` never enables cloud routing.
+When no local backend serves a model, netllm can route to a cloud backend if a **real** API key is available (environment variable, config, or macOS Keychain via the menubar app). The placeholder `netllm-local` never enables cloud routing, and neither does any other token that is not the vendor's own (see [What a client's key can do](#what-a-clients-key-can-do)).
 
 **Pre-configured providers** — Moonshot AI (Kimi), Z.ai (GLM), OpenAI, Anthropic, OpenRouter, and Alibaba Cloud DashScope (Qwen) each have a base URL, model catalog, and auth mode built in (see [config.example.toml](../config.example.toml) `[cloud]` section for the full reference):
 
@@ -261,7 +261,16 @@ On macOS, the same controls live in **Settings → Cloud** (keys stored in Keych
 
 - **Master switch**: `cloud.enabled = false` disables all cloud routing regardless of keys or policies.
 - **Fallback direction**: `cloud.fallback` = `"cloud"` (default: local first, cloud as last resort), `"local"` (cloud first, local as fallback), or `"none"` (no automatic fallback — only reachable via an explicit `allow_cloud` routing policy or `x-netllm-backend` pin).
-- Explicit `[[routing.backends]]` rows and the legacy `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` env-triggered inject still work unchanged — the `[cloud]` section is additive.
+- Explicit `[[routing.backends]]` rows still work unchanged. So does the older route that uses an `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` from the agent's environment, or a key the client sends, without a `[cloud.providers.*]` entry.
+- **Switching a provider off**: `[cloud.providers.openai]` or `[cloud.providers.anthropic]` with `enabled = false` also closes that older route for the vendor, whoever supplies the key. With no such entry the route stays available.
+
+### What a client's key can do
+
+A key sent by a client (`Authorization: Bearer …` on the OpenAI endpoints, `x-api-key` on `/v1/messages`) is forwarded to a cloud vendor only when it is that vendor's: `sk-…` goes to OpenAI and `sk-ant-…` to Anthropic. Anthropic and OpenRouter (`sk-or-…`) keys are never sent to OpenAI. The same check applies to the two environment variables.
+
+The `swarm.cluster_token`, source keys and secrets, and any key this agent holds for a local engine or another provider are never forwarded, whatever they look like. Such a token is ignored for cloud purposes: the request uses local backends and configured providers, and a model nobody serves is answered by netllm itself with a "not found" error (on `/v1/messages`, a 401 asking for an Anthropic key while that route is open).
+
+Some placeholder keys from other tools also start with `sk-`. netllm cannot tell those from a real OpenAI key, so use `netllm-local` as the placeholder, or switch the provider off.
 
 Cloud paths are opt-in; default mesh behavior remains local-first.
 
