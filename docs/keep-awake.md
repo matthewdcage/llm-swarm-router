@@ -1,6 +1,6 @@
 # Keep this computer awake while serving models
 
-A peer that falls asleep drops out of the mesh: its models vanish from routing until someone wakes it. **Keep awake** (`agent.keep_awake`) holds the operating system's own "don't idle-sleep" lock while this machine serves models. It's off by default.
+A peer that falls asleep drops out of the mesh: its models vanish from routing until someone wakes it. **Keep awake** (`agent.keep_awake`) holds the operating system's own "don't idle-sleep" lock while this machine serves models. It's off by default on a new install; a Mac updated from 0.5.3.x [stays awake as before](#macos).
 
 ## Turn it on
 
@@ -47,7 +47,7 @@ The menu bar app holds them itself, for the agent it launched. An agent started 
 
 **Verify:** `pmset -g assertions | grep netllm`
 
-**Upgrading from 0.5.3.x:** older versions of the app always prevented idle sleep while the agent ran, with no setting. That behaviour is now opt-in. To keep it, turn on **Keep this Mac awake while serving** after you upgrade, or run `netllm keep-awake on`.
+**Upgrading from 0.5.3.x:** older versions of the app always prevented idle sleep while the agent ran, with no setting. A Mac updated from one of those versions keeps that behaviour: the first time the updated app starts its agent, it saves `keep_awake = "always"`, because the config has no `keep_awake` line yet. Switch it off in the popover, Settings or with `netllm keep-awake off`, and it stays off. New installs start with it off. An agent started without the app (`netllm serve`, Homebrew) never kept the Mac awake, so nothing changes for it.
 
 ### Linux
 

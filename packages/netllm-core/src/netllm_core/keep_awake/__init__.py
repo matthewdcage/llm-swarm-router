@@ -39,6 +39,7 @@ from netllm_core.keep_awake.manager import (
     platform_key,
     wanted_for,
 )
+from netllm_core.keep_awake.upgrade import keep_upgraded_mac_awake
 
 __all__ = [
     "DELEGATE_ENV",
@@ -52,6 +53,7 @@ __all__ = [
     "default_backend",
     "keep_awake_doctor_checks",
     "keep_awake_summary",
+    "keep_upgraded_mac_awake",
     "os_limits",
     "platform_key",
     "wanted_for",

@@ -90,6 +90,11 @@ struct AppConfig: Sendable {
                 "listen = \"127.0.0.1:11400\"",
                 "role = \"peer\"",
                 "advertise = true",
+                // Written out, not left to the default: an agent this app
+                // launches reads a missing key as "installed before the
+                // setting existed" and keeps the Mac awake, as older
+                // versions did (netllm_core.keep_awake.upgrade).
+                "keep_awake = \"off\"",
                 "",
                 "[discovery]",
                 "providers = [\"omlx\", \"ollama\", \"lmstudio\", \"vllm\"]",
