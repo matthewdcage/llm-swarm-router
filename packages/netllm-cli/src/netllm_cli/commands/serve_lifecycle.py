@@ -14,6 +14,7 @@ from netllm_core.config import (
     is_lan_listen,
     save_config,
 )
+from netllm_core.keep_awake import keep_upgraded_mac_awake
 from netllm_core.models import format_listen, split_listen
 from netllm_discovery.local import scan_local_providers
 from rich.panel import Panel
@@ -71,7 +72,8 @@ def serve(
     cfg_path = _config_path_option(config)
     cfg = _require_config(cfg_path)
 
-    if ensure_lan_mesh_defaults(cfg):
+    stay_awake = keep_upgraded_mac_awake(cfg, cfg_path)
+    if ensure_lan_mesh_defaults(cfg) or stay_awake:
         save_config(cfg, cfg_path)
 
     if host or port:
