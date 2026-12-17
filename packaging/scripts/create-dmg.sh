@@ -28,7 +28,18 @@ ln -s /Applications "$LAYOUT/Applications"
 
 mkdir -p "$OUT_DIR"
 rm -f "$DMG"
-hdiutil create -volname "$VOL_NAME" -srcfolder "$LAYOUT" -ov -format UDZO "$DMG"
+# hdiutil mounts a scratch image while it builds, and fails with "Resource busy"
+# when another process (Spotlight, a malware scan) still has that volume open.
+# It passes on its own moments later, so retry before failing a release build.
+for attempt in 1 2 3 4 5; do
+  hdiutil create -volname "$VOL_NAME" -srcfolder "$LAYOUT" -ov -format UDZO "$DMG" && break
+  if [[ "$attempt" == 5 ]]; then
+    echo "hdiutil create failed $attempt times" >&2
+    exit 1
+  fi
+  echo "hdiutil create failed (attempt $attempt of 5); retrying" >&2
+  sleep $((attempt * 5))
+done
 
 # Sign the DMG container itself when a Developer ID identity is available
 # (release.yml after import-codesign-cert.sh, local-notarized-dmg.sh). An
