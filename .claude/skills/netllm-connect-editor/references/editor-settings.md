@@ -70,6 +70,14 @@ base_url = "http://host.docker.internal:11400/v1"
 
 Swarm: point Honcho at the **gateway** machine URL only after `netllm gateway` on one host.
 
+## Pi
+
+See [docs/pi-agent-integration.md](../../../docs/pi-agent-integration.md).
+
+1. Run `./netllm connect pi-agent` and show the user the copy command it prints. Do not run it without their consent.
+2. If `~/.pi/agent/models.json` already has a `netllm` provider, leave it: its `baseUrl`, `apiKey` and model entries are still used.
+3. Verify: `pi --list-models netllm`
+
 ## LAN / swarm gateway
 
 If using a gateway on another Mac:

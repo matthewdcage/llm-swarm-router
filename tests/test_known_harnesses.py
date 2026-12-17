@@ -15,6 +15,7 @@ def test_registry_ids_match_phase1_deferred_set() -> None:
         "honcho",
         "buzz",
         "hermes-agent",
+        "pi-agent",
     }
 
 
