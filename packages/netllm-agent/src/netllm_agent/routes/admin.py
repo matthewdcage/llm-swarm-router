@@ -20,6 +20,7 @@ from netllm_discovery.local import last_provider_scan_at
 from netllm_agent.admin import (
     apply_config_patch,
     cloud_provider_registry_payload,
+    config_patch_base,
     config_summary,
     doctor_payload,
     harness_registry_payload,
@@ -280,7 +281,7 @@ def register(ctx: RouteContext) -> None:
             raise HTTPException(status_code=400, detail="Expected JSON object")
         listen_before = cfg.agent.listen
         result = save_config_patch(
-            cfg,
+            config_patch_base(cfg, patch, config_path),
             patch,
             config_path=config_path,
             listen_before=listen_before,

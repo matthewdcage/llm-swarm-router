@@ -182,6 +182,10 @@ class StatusMixin:
             "version": get_version(),
             "max_concurrency": self.config.agent.max_concurrency,
             "draining": self.draining,
+            # agent.keep_awake: setting, whether the OS hold is taken, and
+            # why not when it is not (netllm_core.keep_awake). Additive and
+            # ~300 bytes; also tells peers which machines may doze off.
+            "keep_awake": self.keep_awake.snapshot(),
             "routing_capacity": {
                 "spillover_max_local_in_flight": (
                     self.config.routing.spillover_max_local_in_flight

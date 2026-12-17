@@ -154,6 +154,15 @@ final class SettingsViewModel {
         if tokenToggleUntouched { syncRequireClusterTokenFromDocument() }
     }
 
+    /// Keep-awake is also set outside this window (menu bar toggle, CLI,
+    /// dashboard). Unless the user changed it here, take the file's value, so
+    /// saving an unrelated edit does not undo that.
+    func adoptKeepAwake(from disk: NetllmConfigDocument) {
+        guard document.agent.keep_awake == loadedDocument.agent.keep_awake else { return }
+        document.agent.keep_awake = disk.agent.keep_awake
+        loadedDocument.agent.keep_awake = disk.agent.keep_awake
+    }
+
     func discoveryServerRows() -> [(url: String, provider: String)] {
         var rows: [(String, String)] = []
         var seen = Set<String>()
@@ -211,6 +220,7 @@ final class SettingsViewModel {
         "vllm": "VLLM_API_KEY",
         "freetoken": "FREETOKEN_API_KEY",
         "strata": "STRATA_API_KEY",
+        "basalt": "BASALT_API_KEY",
     ]
 
     private func upsertBackendAPIKey(url: String, apiKey: String, provider: String) {
@@ -250,7 +260,7 @@ final class SettingsViewModel {
         "auto", "local_first", "local_spillover", "failover", "round_robin",
         "least_load", "latency_weighted", "batch_shard",
     ]
-    static let providers = ["omlx", "ollama", "lmstudio", "vllm", "freetoken", "strata"]
+    static let providers = ["omlx", "ollama", "lmstudio", "vllm", "freetoken", "strata", "basalt"]
 
     /// Display label and first scan port per discovery provider.
     ///
@@ -271,6 +281,7 @@ final class SettingsViewModel {
         (id: "vllm", label: "vLLM", port: 8000),
         (id: "freetoken", label: "FreeToken", port: 1919),
         (id: "strata", label: "Strata", port: 8080),
+        (id: "basalt", label: "Basalt", port: 8080),
     ]
 
     static func localProviderLabel(_ id: String) -> String {
@@ -708,8 +719,17 @@ final class SettingsViewModel {
                 document.applyLanMeshDefaults()
                 applyRequireClusterTokenOnSave()
                 applyDiscoveryCredentialsOnSave()
+                if let disk = try? configStore.load() { adoptKeepAwake(from: disk) }
+                let keepAwakeChanged =
+                    document.agent.keep_awake != loadedDocument.agent.keep_awake
                 _ = try configStore.save(document)
                 loadedDocument = document
+                if keepAwakeChanged {
+                    // Saving only writes the file; tell the running agent.
+                    MenubarAppModel.shared.setKeepAwakeMode(
+                        KeepAwakeMode(wire: document.agent.keep_awake)
+                    )
+                }
                 syncRequireClusterTokenFromDocument()
                 MenubarAppModel.shared.updateUiSettings(document.ui)
                 needsRestart = true

@@ -499,6 +499,7 @@ class SurfaceHelpersMixin:
                 requested_model=requested_model,
                 capability=capability,
                 api_key=api_key,
+                cloud_route_open=self._legacy_cloud_route_open("anthropic"),
             ),
             last_error,
         )

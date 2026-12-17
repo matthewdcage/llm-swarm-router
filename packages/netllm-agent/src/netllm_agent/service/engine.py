@@ -261,7 +261,7 @@ async def _run_attempt(
             if not retry_peer_path:
                 raise
         finally:
-            service.pool.release(backend)
+            service.pool.release(backend, plan.estimate)
             BACKEND_IN_FLIGHT.labels(backend=use_backend.base_url).set(
                 backend.in_flight
             )
@@ -376,9 +376,9 @@ async def _connect_stream(
                         exc,
                     )
             if retry_peer_path:
-                _release_backend(service, backend)
+                _release_backend(service, backend, plan)
                 continue
-            _release_backend(service, backend)
+            _release_backend(service, backend, plan)
             raise
     return StreamSession(
         adapter=adapter,
@@ -393,8 +393,8 @@ async def _connect_stream(
     )
 
 
-def _release_backend(service: Any, backend: Backend) -> None:
-    service.pool.release(backend)
+def _release_backend(service: Any, backend: Backend, plan: RequestPlan) -> None:
+    service.pool.release(backend, plan.estimate)
     BACKEND_IN_FLIGHT.labels(backend=backend.base_url).set(backend.in_flight)
     service._update_health_metrics()
 
@@ -565,5 +565,5 @@ class StreamSession:
             return
         self._released = True
         service = self._adapter.service
-        _release_backend(service, self._backend)
+        _release_backend(service, self._backend, self._plan)
         service._source_release(self._plan.source.id)

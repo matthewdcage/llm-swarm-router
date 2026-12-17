@@ -87,6 +87,8 @@ struct StatsSnapshot: Sendable {
     var lastPeerScanAt: Double?
     var routingStrategy: String = ""
     var draining: Bool = false
+    /// `status.keep_awake` — nil from an agent that predates the field.
+    var keepAwake: KeepAwakeStatus?
     /// `status.reachable` — false when loopback-only and not LAN-routable.
     var reachable: Bool = true
     var sourceRequests: [String: Int] = [:]
@@ -154,6 +156,7 @@ final class StatsPoller {
             snap.role = status["role"] as? String ?? "peer"
             snap.routingStrategy = status["routing_strategy"] as? String ?? ""
             snap.draining = status["draining"] as? Bool ?? false
+            snap.keepAwake = KeepAwakeStatus.from(status["keep_awake"])
             snap.reachable = status["reachable"] as? Bool ?? true
             snap.agentID = status["agent_id"] as? String ?? ""
             snap.hostname = status["hostname"] as? String ?? ""

@@ -1,0 +1,12 @@
+{
+  "status": "ok",
+  "model": "Qwen4-35B-A3B-Basalt-MXFP8",
+  "max_context": 262144,
+  "images": true,
+  "api_key": false,
+  "loaded": true,
+  "loading": false,
+  "service": "basalt",
+  "percent": null,
+  "swap": null
+}

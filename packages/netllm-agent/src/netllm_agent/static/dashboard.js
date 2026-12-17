@@ -21,6 +21,7 @@ const PROVIDERS_BOOTSTRAP = [
   "vllm",
   "freetoken",
   "strata",
+  "basalt",
   // netllm:generated:end:local-provider-ids
 ];
 let PROVIDERS = [...PROVIDERS_BOOTSTRAP];

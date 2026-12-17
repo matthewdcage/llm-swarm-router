@@ -21,12 +21,10 @@ def is_netllm_placeholder_key(key: str) -> bool:
     """True for the "netllm-local" sentinel or any "netllm-<id>"
     (optionally ".<secret>") virtual source key.
 
-    Callers that might forward a caller-supplied key upstream as a real
-    cloud API key (service._openai_api_key / _anthropic_api_key) must
-    treat any of these the same way they already treated the bare
-    "netllm-local" placeholder: never forward it. Every real Anthropic
-    or OpenAI key uses that vendor's own prefix ("sk-ant-", "sk-"), never
-    "netllm-", so this check can't collide with a genuine credential.
+    Never a vendor's key: every real Anthropic or OpenAI key uses that
+    vendor's own prefix ("sk-ant-", "sk-"). To decide whether a key may be
+    forwarded to a cloud provider, ask ``cloud_credentials`` -- this is only
+    one of the things it rules out.
     """
     return bool(key) and key.startswith(_KEY_PREFIX)
 

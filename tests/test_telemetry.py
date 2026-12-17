@@ -812,7 +812,7 @@ async def test_stream_session_threads_measured_ttft_into_telemetry(
 
     service = _StubService(tmp_path / "stats.json")
     service.pool.acquire = lambda backend: None  # type: ignore[attr-defined]
-    service.pool.release = lambda backend: None  # type: ignore[attr-defined]
+    service.pool.release = lambda backend, estimate=None: None  # type: ignore[attr-defined]
     service._update_health_metrics = lambda: None  # type: ignore[attr-defined]
     service._source_release = lambda source_id: None  # type: ignore[attr-defined]
 
@@ -822,6 +822,7 @@ async def test_stream_session_threads_measured_ttft_into_telemetry(
         source=SimpleNamespace(id="cursor"),
         policy_key="0:local-openai",
         api_format="openai",
+        estimate=None,
     )
     recorder = AttemptRecorder(service, plan)  # type: ignore[arg-type]
 

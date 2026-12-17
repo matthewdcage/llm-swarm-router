@@ -369,17 +369,16 @@ def test_virtual_source_keys_are_never_forwarded_as_cloud_credentials() -> None:
     docs/cli-source-routing-plan.md Phase 5."""
     from netllm_agent.service import AgentService
 
-    assert AgentService._openai_api_key({"authorization": "Bearer netllm-codex"}) == ""
-    assert (
-        AgentService._openai_api_key({"authorization": "Bearer netllm-buzz.s3cret"})
-        == ""
-    )
-    assert AgentService._anthropic_api_key({"x-api-key": "netllm-claude-code"}) == ""
+    service = AgentService(NetllmConfig())
+
+    assert service._openai_api_key({"authorization": "Bearer netllm-codex"}) == ""
+    assert service._openai_api_key({"authorization": "Bearer netllm-buzz.s3cret"}) == ""
+    assert service._anthropic_api_key({"x-api-key": "netllm-claude-code"}) == ""
     # A real-looking credential still passes through unchanged.
     assert (
-        AgentService._openai_api_key({"authorization": "Bearer sk-real-key-123"})
+        service._openai_api_key({"authorization": "Bearer sk-real-key-123"})
         == "sk-real-key-123"
     )
-    assert AgentService._anthropic_api_key({"x-api-key": "sk-ant-real-key"}) == (
+    assert service._anthropic_api_key({"x-api-key": "sk-ant-real-key"}) == (
         "sk-ant-real-key"
     )

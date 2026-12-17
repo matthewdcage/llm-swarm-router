@@ -10,13 +10,13 @@ User-facing guides for **llm-swarm-router** (netllm). For developers and agents,
 | **Linux** | [linux-install.md](linux-install.md) | [linux-troubleshooting.md](linux-troubleshooting.md) |
 | **Windows** | [windows-install.md](windows-install.md) | [windows-troubleshooting.md](windows-troubleshooting.md) |
 
-Overview: [platform-matrix.md](platform-matrix.md)
+Overview: [platform-matrix.md](platform-matrix.md) · Keep a peer awake while it serves: [keep-awake.md](keep-awake.md)
 
 ## Releases
 
 | Topic | Doc |
 |-------|-----|
-| Latest release | [v0.5.3.3 release notes](release-notes/v0.5.3.3.md) (busy and unloaded Macs, Settings model lists) · [v0.5.3.2](release-notes/v0.5.3.2.md) (engine usage signals in routing) · [v0.5.3.1](release-notes/v0.5.3.1.md) (macOS Settings fix) · [v0.5.3.0](release-notes/v0.5.3.0.md) (state-aware routing) · [v0.5.2.0](release-notes/v0.5.2.0.md) · [GitHub Releases](https://github.com/matthewdcage/llm-swarm-router/releases) |
+| Latest release | [v0.5.4.0 release notes](release-notes/v0.5.4.0.md) (local keys stay off OpenAI and Anthropic, keep-awake setting, long prompts spread out) · [v0.5.3.4](release-notes/v0.5.3.4.md) (abandoned requests stop, new conversations go to the fastest machine) · [v0.5.3.3](release-notes/v0.5.3.3.md) (busy and unloaded Macs, Settings model lists) · [v0.5.3.2](release-notes/v0.5.3.2.md) (engine usage signals in routing) · [v0.5.3.1](release-notes/v0.5.3.1.md) (macOS Settings fix) · [v0.5.3.0](release-notes/v0.5.3.0.md) (state-aware routing) · [v0.5.2.0](release-notes/v0.5.2.0.md) · [GitHub Releases](https://github.com/matthewdcage/llm-swarm-router/releases) |
 | Prior alpha (Linux/Windows) | [v0.2.2 release notes](release-notes/v0.2.2-alpha.md) |
 | Linux/Windows QA checklist | [solutions/linux-windows-alpha-qa.md](solutions/linux-windows-alpha-qa.md) |
 
