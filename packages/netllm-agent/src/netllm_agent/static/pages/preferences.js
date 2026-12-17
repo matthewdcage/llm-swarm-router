@@ -187,6 +187,14 @@ function prefsBehaviourSection(root) {
 function prefsUpdateNote(info) {
   if (!info) return pill("neutral", "Status unknown");
   if (info.update_available) return pill("warn", `v${info.latest} available`);
+  if (info.update_pending) {
+    return pill(
+      "neutral",
+      info.update_pending === "preparing"
+        ? `v${info.latest} being prepared`
+        : `v${info.latest} has no download`
+    );
+  }
   // A failed check is a real failure, not an absence of news: the agent could
   // not reach the release feed, so "no update available" below is unproven.
   // Rendering it neutral read as "fine, nothing to do".
@@ -216,7 +224,7 @@ function prefsUpdatesSection(root) {
       const btn = e.currentTarget;
       btn.disabled = true;
       loadUpdateCheck(true).then(() => {
-        showToast("Update check complete");
+        showToast(updateCheckToast());
         render();
       });
     })
@@ -306,6 +314,27 @@ function prefsUpdatesSection(root) {
         );
       }
       detail.appendChild(sha);
+    }
+  } else if (info.update_pending) {
+    detail.appendChild(
+      textEl(
+        "div",
+        "",
+        info.update_pending === "preparing"
+          ? `v${info.latest} has been released, but its download for this machine ` +
+              `is still being prepared (you have v${info.current}).`
+          : `v${info.latest} has been released without a verifiable download for ` +
+              `this machine (you have v${info.current}).`
+      )
+    );
+    if (info.download_url) {
+      const page = el("a", "btn secondary");
+      if (setSafeHref(page, info.download_url)) {
+        page.target = "_blank";
+        page.rel = "noopener";
+      }
+      page.textContent = "Open release page";
+      detail.appendChild(page);
     }
   } else {
     detail.appendChild(

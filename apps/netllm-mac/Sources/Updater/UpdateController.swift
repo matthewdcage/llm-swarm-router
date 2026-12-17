@@ -16,6 +16,23 @@ struct GitHubRelease: Sendable, Equatable {
     let releaseNotesURL: URL
     /// False when the release exists but has no macOS DMG — downloadURL points at the release page.
     let hasDMGAsset: Bool
+    let publishedAt: Date?
+
+    /// Both the DMG and its checksum are attached. `release.yml` attaches them
+    /// 6 to 25 minutes *after* the release is published, so a release without
+    /// them is normally one that is still building, not a manual download.
+    var isInstallable: Bool { hasDMGAsset && sha256URL != nil }
+
+    /// How long after publication a missing download is still expected to turn
+    /// up (the longest real gap includes someone re-running a lost build).
+    /// Mirrors `PENDING_WINDOW_SECONDS` in netllm_core/update.py; pinned by
+    /// tests/test_update.py.
+    static let pendingWindowSeconds: TimeInterval = 21600
+
+    func isStillBeingPrepared(now: Date = Date()) -> Bool {
+        guard !isInstallable, let publishedAt else { return false }
+        return now.timeIntervalSince(publishedAt) < Self.pendingWindowSeconds
+    }
 }
 
 @MainActor
@@ -26,6 +43,9 @@ final class UpdateController {
     enum UpdateState: Equatable {
         case idle
         case checking
+        /// Newer release whose DMG or checksum is not attached yet. Not an
+        /// offer: no badge, and "Check for Updates…" stays in the menu.
+        case pending(GitHubRelease)
         case available(GitHubRelease)
         case downloading(progress: Double?)
         case readyToInstall(localDMG: URL, release: GitHubRelease)
@@ -35,16 +55,41 @@ final class UpdateController {
 
     private(set) var state: UpdateState = .idle
 
-    private let repo = "matthewdcage/llm-swarm-router"
     private let preferredAssetName = "llm-swarm-router.dmg"
     private var pollTask: Task<Void, Never>?
     private var server: ServerProcess?
-    private let checker = ReleasesChecker()
+    private let latestRelease: (_ userAgent: String) async -> GitHubRelease?
+    private let automaticChecksEnabled: () -> Bool
+    private let pollSleep: (TimeInterval) async throws -> Void
+    private let showAlert: (_ title: String, _ text: String, _ style: NSAlert.Style) -> Void
     private var activeDownloader: UpdateDownloader?
     private var activeDownloadRelease: GitHubRelease?
     private var downloadTask: Task<Void, Never>?
 
     private static let downloadTimeoutSeconds: UInt64 = 900 // 15 minutes
+    static let pollIntervalSeconds: TimeInterval = 3600
+    /// While a release is still being prepared. The agent's dashboard uses the
+    /// same cadence (`UPDATE_PENDING_POLL_MS`).
+    static let pendingPollIntervalSeconds: TimeInterval = 600
+
+    /// The parameters exist for tests; the app uses `shared`.
+    init(
+        latestRelease: @escaping (_ userAgent: String) async -> GitHubRelease? = {
+            await ReleasesChecker().latestRelease(userAgent: $0)
+        },
+        automaticChecksEnabled: @escaping () -> Bool = {
+            AppConfig.load().checkForUpdatesAutomatically
+        },
+        pollSleep: @escaping (TimeInterval) async throws -> Void = {
+            try await Task.sleep(for: .seconds($0))
+        },
+        showAlert: ((_ title: String, _ text: String, _ style: NSAlert.Style) -> Void)? = nil
+    ) {
+        self.latestRelease = latestRelease
+        self.automaticChecksEnabled = automaticChecksEnabled
+        self.pollSleep = pollSleep
+        self.showAlert = showAlert ?? Self.runAlert
+    }
 
     private var cacheDirectory: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -79,17 +124,23 @@ final class UpdateController {
     }
 
     /// Promote a verified cached DMG to ready-to-install regardless of download UI state.
-    func reconcileDownloadWithDisk() async {
+    /// Pass `known` when the latest release was just fetched, to save a request.
+    func reconcileDownloadWithDisk(known: GitHubRelease? = nil) async {
         if case .readyToInstall = state { return }
         if case .installing = state { return }
+        // No checksum published yet, so there is nothing a cached DMG could be
+        // verified against (and no reason to spend an API request finding out).
+        if case .pending = state { return }
 
         let release: GitHubRelease?
-        if let activeDownloadRelease {
+        if let known {
+            release = known
+        } else if let activeDownloadRelease {
             release = activeDownloadRelease
         } else if case .available(let available) = state {
             release = available
         } else {
-            release = await checker.latestRelease(userAgent: userAgent)
+            release = await latestRelease(userAgent)
         }
         guard let release, isNewer(release) else {
             return
@@ -182,14 +233,34 @@ final class UpdateController {
         return digest == expectedHex.lowercased()
     }
 
-    func startPolling(interval: TimeInterval = 3600) {
+    func startPolling() {
+        schedulePolling(firstCheckAfter: 0)
+    }
+
+    private func schedulePolling(firstCheckAfter initialDelay: TimeInterval) {
         pollTask?.cancel()
+        let sleep = pollSleep
         pollTask = Task { [weak self] in
+            var delay = initialDelay
             while !Task.isCancelled {
+                if delay > 0 {
+                    do { try await sleep(delay) } catch { return }
+                }
                 await self?.checkOnce(force: false)
-                try? await Task.sleep(for: .seconds(interval))
+                guard let next = self?.nextPollDelay() else { return }
+                delay = next
             }
         }
+    }
+
+    /// Hourly, except while a release's download is still being prepared.
+    /// Bounded by age so a release that never gets a DMG does not keep every
+    /// Mac polling GitHub's shared per-IP budget for ever.
+    func nextPollDelay(now: Date = Date()) -> TimeInterval {
+        if case .pending(let release) = state, release.isStillBeingPrepared(now: now) {
+            return Self.pendingPollIntervalSeconds
+        }
+        return Self.pollIntervalSeconds
     }
 
     func stopPolling() {
@@ -197,16 +268,16 @@ final class UpdateController {
         pollTask = nil
     }
 
-    func restartPollingIfNeeded(interval: TimeInterval = 3600) {
-        if AppConfig.load().checkForUpdatesAutomatically {
-            startPolling(interval: interval)
+    func restartPollingIfNeeded() {
+        if automaticChecksEnabled() {
+            startPolling()
         } else {
             stopPolling()
         }
     }
 
     func checkOnce(force: Bool = true) async {
-        if !force && !AppConfig.load().checkForUpdatesAutomatically {
+        if !force && !automaticChecksEnabled() {
             return
         }
         if case .installing = state {
@@ -220,45 +291,52 @@ final class UpdateController {
             }
             return
         }
+        // A background poll must not repaint a running download as "checking".
+        if !force, case .downloading = state {
+            return
+        }
 
-        let preservedReady: (URL, GitHubRelease)? = {
-            if case .readyToInstall(let dmg, let release) = state {
-                return (dmg, release)
-            }
-            return nil
-        }()
+        let previous = state
         setState(.checking)
-        guard let release = await checker.latestRelease(userAgent: userAgent) else {
+        guard let release = await latestRelease(userAgent) else {
             if force {
                 setState(.failed("Unable to check for updates"))
                 presentCheckFailedAlert("Could not reach GitHub to check for updates. Check your network and try again.")
-            } else if let preservedReady {
-                setState(.readyToInstall(localDMG: preservedReady.0, release: preservedReady.1))
-            } else {
-                setState(.idle)
-            }
-            return
-        }
-        if !isNewer(release) {
-            if let preservedReady {
-                setState(.readyToInstall(localDMG: preservedReady.0, release: preservedReady.1))
-            } else {
-                setState(.idle)
-                if force {
-                    presentUpToDateAlert()
+            } else if case .checking = state {
+                // One failed poll is not news: keep what was known, so a
+                // pending release also keeps its faster re-check.
+                switch previous {
+                case .pending, .available:
+                    setState(previous)
+                default:
+                    setState(.idle)
                 }
             }
             return
         }
-        await reconcileDownloadWithDisk()
+        if !isNewer(release) {
+            setState(.idle)
+            if force {
+                presentUpToDateAlert()
+            }
+            return
+        }
+        guard release.isInstallable else {
+            setState(.pending(release))
+            if force {
+                // The running poll may be most of an hour from its next check.
+                if pollTask != nil {
+                    schedulePolling(firstCheckAfter: nextPollDelay())
+                }
+                presentDownloadPendingAlert(release: release)
+            }
+            return
+        }
+        await reconcileDownloadWithDisk(known: release)
         if case .readyToInstall(_, let cached) = state {
             if force {
                 presentUpdateAlreadyCachedAlert(version: cached.version)
             }
-            return
-        }
-        if let preservedReady, preservedReady.1.version == release.version {
-            setState(.readyToInstall(localDMG: preservedReady.0, release: preservedReady.1))
             return
         }
         setState(.available(release))
@@ -276,11 +354,9 @@ final class UpdateController {
         guard !Task.isCancelled else { return }
         // No sidecar means no way to verify the DMG, so it is never installed
         // in-app: hand the user the release page instead.
-        guard release.hasDMGAsset, release.sha256URL != nil else {
-            if release.hasDMGAsset {
-                UpdateLogger.log("v\(release.version) has no SHA256 sidecar — opening release page instead")
-            }
-            openDownloadInBrowser(for: release)
+        guard release.isInstallable else {
+            UpdateLogger.log("v\(release.version) has no DMG with a SHA256 sidecar — opening release page instead")
+            openReleaseNotes(for: release)
             return
         }
         let destination = cachedDMGURL(for: release)
@@ -375,50 +451,69 @@ final class UpdateController {
         }
     }
 
-    private func presentDownloadReadyAlert(version: String) {
+    private static func runAlert(title: String, text: String, style: NSAlert.Style) {
         NSApp.activate(ignoringOtherApps: true)
-        let readyAlert = NSAlert()
-        readyAlert.messageText = "Update v\(version) ready"
-        readyAlert.informativeText = "Open the menubar popover and choose Install, or use Settings → Install and Quit."
-        readyAlert.addButton(withTitle: "OK")
-        readyAlert.runModal()
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.alertStyle = style
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func presentDownloadReadyAlert(version: String) {
+        showAlert(
+            "Update v\(version) ready",
+            "Open the menubar popover and choose Install, or use Settings → Install and Quit.",
+            .informational
+        )
     }
 
     private func presentUpToDateAlert() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "You're up to date"
-        alert.informativeText = "\(AppBranding.displayName) v\(currentVersion) is the latest release available from GitHub."
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        showAlert(
+            "You're up to date",
+            "\(AppBranding.displayName) v\(currentVersion) is the latest release available from GitHub.",
+            .informational
+        )
     }
 
     private func presentCheckFailedAlert(_ message: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Update check failed"
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        showAlert("Update check failed", message, .warning)
+    }
+
+    private func presentDownloadPendingAlert(release: GitHubRelease) {
+        if release.isStillBeingPrepared() {
+            let next = pollTask == nil
+                ? "Check again in a few minutes."
+                : "\(AppBranding.displayName) will check again every few minutes."
+            showAlert(
+                "Version \(release.version) is still being prepared",
+                "It has been released, but the Mac download is not ready yet. \(next)",
+                .informational
+            )
+        } else {
+            showAlert(
+                "Version \(release.version) has no Mac download",
+                "It has been released, but without a Mac download that can be verified and installed. Settings → Updates links to the release page.",
+                .informational
+            )
+        }
     }
 
     private func presentUpdateAvailableAlert(release: GitHubRelease) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Update available"
-        alert.informativeText = "Version \(release.version) is available. Use Download in the menubar popover or Settings → Updates."
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        showAlert(
+            "Update available",
+            "Version \(release.version) is available. Use Download in the menubar popover or Settings → Updates.",
+            .informational
+        )
     }
 
     private func presentUpdateAlreadyCachedAlert(version: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Update v\(version) ready to install"
-        alert.informativeText = "The update is already downloaded. Choose Install in the menubar popover or Settings → Install and Quit."
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        showAlert(
+            "Update v\(version) ready to install",
+            "The update is already downloaded. Choose Install in the menubar popover or Settings → Install and Quit.",
+            .informational
+        )
     }
 
     func installUpdate(release: GitHubRelease, localDMG: URL) async {
@@ -511,6 +606,7 @@ final class UpdateController {
         NSWorkspace.shared.open(release.downloadURL)
     }
 
+    /// The release on offer, if any. Drives the menubar badge.
     var availableRelease: GitHubRelease? {
         switch state {
         case .available(let release), .readyToInstall(_, let release):
@@ -526,11 +622,12 @@ final class UpdateController {
             return nil
         case .checking:
             return "Checking for updates…"
+        case .pending(let release):
+            return release.isStillBeingPrepared()
+                ? "v\(release.version) released — Mac download being prepared"
+                : "v\(release.version) released — no Mac download"
         case .available(let release):
-            if release.hasDMGAsset {
-                return "Update available (v\(release.version))"
-            }
-            return "Update available (v\(release.version)) — download manually"
+            return "Update available (v\(release.version))"
         case .downloading(let progress):
             if let progress {
                 return String(format: "Downloading update… %.0f%%", progress * 100)
@@ -568,6 +665,8 @@ final class UpdateController {
             UpdateLogger.log("state idle")
         case .checking:
             UpdateLogger.log("state checking")
+        case .pending(let release):
+            UpdateLogger.log("state pending v\(release.version) (DMG or SHA256 sidecar not attached yet)")
         case .available(let release):
             UpdateLogger.log("state available v\(release.version)")
         case .downloading(let progress):
@@ -642,58 +741,72 @@ final class ReleasesChecker: Sendable {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-            if json["prerelease"] as? Bool == true { return nil }
-            guard let tag = json["tag_name"] as? String,
-                  let assets = json["assets"] as? [[String: Any]],
-                  let htmlURLString = json["html_url"] as? String,
-                  let htmlURL = URL(string: htmlURLString) else { return nil }
-            let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-
-            var selected: (name: String, url: URL, size: Int)?
-            for asset in assets {
-                guard let name = asset["name"] as? String,
-                      let browser = asset["browser_download_url"] as? String,
-                      let dl = URL(string: browser) else { continue }
-                let size = asset["size"] as? Int ?? 0
-                if name == preferredAssetName {
-                    selected = (name, dl, size)
-                    break
-                }
-                if selected == nil, name.hasSuffix(".dmg") {
-                    selected = (name, dl, size)
-                }
-            }
-            if let picked = selected {
-                let shaURL = assets.compactMap { asset -> URL? in
-                    guard let name = asset["name"] as? String,
-                          name == "\(picked.name).sha256",
-                          let browser = asset["browser_download_url"] as? String else { return nil }
-                    return URL(string: browser)
-                }.first
-
-                return GitHubRelease(
-                    version: version,
-                    downloadURL: picked.url,
-                    assetName: picked.name,
-                    assetSize: picked.size,
-                    sha256URL: shaURL,
-                    releaseNotesURL: htmlURL,
-                    hasDMGAsset: true
-                )
-            }
-
-            return GitHubRelease(
-                version: version,
-                downloadURL: htmlURL,
-                assetName: "",
-                assetSize: 0,
-                sha256URL: nil,
-                releaseNotesURL: htmlURL,
-                hasDMGAsset: false
-            )
+            return parseRelease(data)
         } catch {
             return nil
         }
+    }
+
+    /// Decodes GitHub's `releases/latest` body; nil when unreadable or a prerelease.
+    func parseRelease(_ data: Data) -> GitHubRelease? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if json["prerelease"] as? Bool == true { return nil }
+        guard let tag = json["tag_name"] as? String,
+              let allAssets = json["assets"] as? [[String: Any]],
+              let htmlURLString = json["html_url"] as? String,
+              let htmlURL = URL(string: htmlURLString) else { return nil }
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+
+        // GitHub lists an asset while it is still uploading; it is not there to
+        // download until its state is "uploaded".
+        let assets = allAssets.filter { ($0["state"] as? String ?? "uploaded") == "uploaded" }
+        let publishedAt = (json["published_at"] as? String).flatMap {
+            ISO8601DateFormatter().date(from: $0)
+        }
+
+        var selected: (name: String, url: URL, size: Int)?
+        for asset in assets {
+            guard let name = asset["name"] as? String,
+                  let browser = asset["browser_download_url"] as? String,
+                  let dl = URL(string: browser) else { continue }
+            let size = asset["size"] as? Int ?? 0
+            if name == preferredAssetName {
+                selected = (name, dl, size)
+                break
+            }
+            if selected == nil, name.hasSuffix(".dmg") {
+                selected = (name, dl, size)
+            }
+        }
+        if let picked = selected {
+            let shaURL = assets.compactMap { asset -> URL? in
+                guard let name = asset["name"] as? String,
+                      name == "\(picked.name).sha256",
+                      let browser = asset["browser_download_url"] as? String else { return nil }
+                return URL(string: browser)
+            }.first
+
+            return GitHubRelease(
+                version: version,
+                downloadURL: picked.url,
+                assetName: picked.name,
+                assetSize: picked.size,
+                sha256URL: shaURL,
+                releaseNotesURL: htmlURL,
+                hasDMGAsset: true,
+                publishedAt: publishedAt
+            )
+        }
+
+        return GitHubRelease(
+            version: version,
+            downloadURL: htmlURL,
+            assetName: "",
+            assetSize: 0,
+            sha256URL: nil,
+            releaseNotesURL: htmlURL,
+            hasDMGAsset: false,
+            publishedAt: publishedAt
+        )
     }
 }

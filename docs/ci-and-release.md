@@ -83,6 +83,10 @@ Release job builds and attaches: `llm-swarm-router.dmg` (ad-hoc until notarized)
 
 Watch: `gh run list --workflow=release.yml --limit 1` then `gh run view <id>`.
 
+**Until the files are attached** (6 to 25 minutes for the DMG), installed apps and dashboards report the release as *being prepared*, not as an available update, and re-check every 10 minutes.
+
+**A lost build fails the run.** `verify-release-assets` runs last, even when a build was cancelled because no runner was free, and lists any missing download or checksum. Fix: `gh run rerun <id> --failed` (cancelled jobs count as failed), which re-runs the check too.
+
 ## Do not
 
 - Commit `test-menubar-e2e.sh` steps that call scripts not in the repo (e.g. `test_macos_app_install_flags.sh` must be committed with the e2e hook-up).
