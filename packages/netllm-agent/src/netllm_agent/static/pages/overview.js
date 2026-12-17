@@ -261,7 +261,7 @@ function ovUpdateControl() {
       const btn = e.currentTarget;
       btn.disabled = true;
       loadUpdateCheck(true).then(() => {
-        showToast("Update check complete");
+        showToast(updateCheckToast());
         render();
       });
     })
@@ -270,6 +270,17 @@ function ovUpdateControl() {
     // A failed check is a real failure, not "no update": the agent could not
     // reach the release feed, so "up to date" would be unproven.
     row.appendChild(textEl("span", "text-warn", "check failed"));
+  } else if (info?.update_pending) {
+    // Newer, but nothing to install yet: news, not something that needs you.
+    row.appendChild(
+      textEl(
+        "span",
+        "muted",
+        info.update_pending === "preparing"
+          ? `v${info.latest} being prepared`
+          : `v${info.latest} has no download`
+      )
+    );
   } else if (info) {
     row.appendChild(textEl("span", "muted", "up to date"));
   } else {

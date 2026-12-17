@@ -653,8 +653,19 @@ private struct MenubarUpdateActions: View {
     var body: some View {
         HStack(spacing: 6) {
             switch model.updateController.state {
+            case .pending(let release):
+                if !release.isStillBeingPrepared() {
+                    Button("Open") {
+                        model.updateController.openReleaseNotes(for: release)
+                    }
+                    .controlSize(.small)
+                }
+                Button("Check") {
+                    Task { await model.updateController.checkOnce(force: true) }
+                }
+                .controlSize(.small)
             case .available(let release):
-                if release.hasDMGAsset, InstallLocation.canAutoInstall() {
+                if InstallLocation.canAutoInstall() {
                     Button("Download") {
                         model.updateController.downloadUpdate(release: release)
                     }

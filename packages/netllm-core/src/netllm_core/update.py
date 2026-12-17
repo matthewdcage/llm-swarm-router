@@ -9,6 +9,7 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Literal
@@ -32,6 +33,14 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _RELEASE_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": None}
 _CACHE_TTL_SECONDS = 900
 
+# release.yml attaches each platform's package minutes *after* the release is
+# published (6 to 25 for the DMG), so a newer release without one is normally
+# still building. It is reported as `update_pending`, not as an update.
+PENDING_WINDOW_SECONDS = 6 * 3600
+# Shorter than the dashboard's pending re-check (UPDATE_PENDING_POLL_MS), so
+# that check sees a package attached since the last one.
+_PENDING_CACHE_TTL_SECONDS = 300
+
 
 @dataclass(frozen=True)
 class ReleaseAsset:
@@ -46,6 +55,7 @@ class GitHubReleaseInfo:
     prerelease: bool
     html_url: str
     assets: tuple[ReleaseAsset, ...]
+    published_at: str | None = None
 
 
 # Prerelease ordering. Every rank is BELOW `_FINAL_RANK`, which is what makes
@@ -229,6 +239,9 @@ def _parse_release(data: dict[str, Any]) -> GitHubReleaseInfo | None:
         url = str(raw.get("browser_download_url") or "")
         if not name or not url:
             continue
+        if str(raw.get("state") or "uploaded") != "uploaded":
+            # GitHub lists an asset while its upload is still running.
+            continue
         try:
             size = int(raw.get("size") or 0)
         except (TypeError, ValueError):
@@ -239,6 +252,7 @@ def _parse_release(data: dict[str, Any]) -> GitHubReleaseInfo | None:
         prerelease=bool(data.get("prerelease")),
         html_url=str(data.get("html_url") or ""),
         assets=tuple(assets),
+        published_at=str(data.get("published_at") or "") or None,
     )
 
 
@@ -419,6 +433,7 @@ def select_asset(
             "asset_name": None,
             "asset_size": None,
             "upgrade_hint": "brew upgrade netllm",
+            "package_expected": False,
         }
 
     if method == "source":
@@ -427,14 +442,19 @@ def select_asset(
             "asset_name": None,
             "asset_size": None,
             "upgrade_hint": "git pull && uv sync",
+            "package_expected": False,
         }
 
     asset: ReleaseAsset | None = None
+    # False where "no asset" is the permanent answer (nothing is built for
+    # arm64 Linux), not a package that has yet to be attached.
+    package_expected = True
     # Explicit upgrade channel wins over sys.platform — dev machines on macOS
     # still need linux-systemd hints when the channel is patched in tests or
     # when probing cross-platform upgrade copy.
     if method == "linux-systemd":
         asset = _linux_package_asset(release.assets, version)
+        package_expected = platform.machine().lower() in _LINUX_PACKAGE_ARCHES
     elif method in ("windows-service", "windows-zip"):
         asset = _asset_by_name(
             assets=release.assets,
@@ -444,6 +464,7 @@ def select_asset(
         asset = _asset_by_name(assets=release.assets, name="llm-swarm-router.dmg")
     elif sys.platform.startswith("linux"):
         asset = _linux_package_asset(release.assets, version)
+        package_expected = platform.machine().lower() in _LINUX_PACKAGE_ARCHES
     elif sys.platform == "win32":
         asset = _asset_by_name(
             assets=release.assets,
@@ -451,6 +472,8 @@ def select_asset(
         ) or _asset_by_glob(release.assets, "netllm-*-windows-x64.zip")
     elif sys.platform == "darwin":
         asset = _asset_by_name(assets=release.assets, name="llm-swarm-router.dmg")
+    else:
+        package_expected = False
 
     if asset is None:
         return {
@@ -458,6 +481,7 @@ def select_asset(
             "asset_name": None,
             "asset_size": None,
             "upgrade_hint": None,
+            "package_expected": package_expected,
         }
 
     return {
@@ -465,6 +489,7 @@ def select_asset(
         "asset_name": asset.name,
         "asset_size": asset.size,
         "upgrade_hint": _package_install_hint(asset.name),
+        "package_expected": True,
     }
 
 
@@ -493,6 +518,33 @@ def _package_install_hint(asset_name: str) -> str | None:
     if name.endswith(".zip"):
         return None  # Windows: unpacking location is the user's choice
     return None
+
+
+def pending_state(
+    release: GitHubReleaseInfo, asset_info: dict[str, Any]
+) -> Literal["preparing", "missing"] | None:
+    """Why `release` cannot be installed here yet, or None when it can.
+
+    `asset_info` is `select_asset(release)`.
+
+    "preparing": published recently, the package or its checksum is still to
+    come. "missing": it should have arrived by now (a lost build), so only the
+    release page is left. Same rule as `GitHubRelease.isInstallable` /
+    `isStillBeingPrepared` in the macOS app's UpdateController.swift.
+    """
+    if not asset_info["package_expected"]:
+        return None
+    asset_name = asset_info["asset_name"]
+    if asset_name and find_sha256_sidecar(release.assets, asset_name):
+        return None
+    try:
+        published = datetime.fromisoformat(release.published_at or "")
+    except ValueError:
+        return "missing"
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=UTC)
+    age = time.time() - published.timestamp()
+    return "preparing" if age < PENDING_WINDOW_SECONDS else "missing"
 
 
 def find_sha256_sidecar(
@@ -602,6 +654,7 @@ async def build_update_check_payload(
                 "current": current,
                 "latest": current,
                 "update_available": False,
+                "update_pending": None,
                 "prerelease": False,
                 "release_notes_url": f"https://github.com/{GITHUB_REPO}/releases/latest",
                 "download_url": None,
@@ -616,10 +669,20 @@ async def build_update_check_payload(
         asset_info = select_asset(release)
         sha256: str | None = None
         asset_name = asset_info.get("asset_name")
+        newer = compare_versions(current, release.version) < 0
+        pending = pending_state(release, asset_info) if newer else None
+        if pending is not None:
+            # The release page is the only thing worth linking: a package whose
+            # checksum is not published yet cannot be verified.
+            asset_name = None
+            asset_info = {"download_url": release.html_url}
+            _RELEASE_CACHE["expires_at"] = min(
+                float(_RELEASE_CACHE["expires_at"]),
+                time.time() + _PENDING_CACHE_TTL_SECONDS,
+            )
         if isinstance(asset_name, str):
             sha256 = await fetch_sha256_for_asset(client, release.assets, asset_name)
 
-        update_available = compare_versions(current, release.version) < 0
         # download_url falls back to the release *page* when no asset matched,
         # so it cannot stand in for "there is a DMG to install". Auto-install
         # also needs a published checksum: nothing installs unverified.
@@ -633,7 +696,8 @@ async def build_update_check_payload(
         return {
             "current": current,
             "latest": release.version,
-            "update_available": update_available,
+            "update_available": newer and pending is None,
+            "update_pending": pending,
             "prerelease": release.prerelease,
             "release_notes_url": release.html_url,
             "download_url": asset_info.get("download_url"),

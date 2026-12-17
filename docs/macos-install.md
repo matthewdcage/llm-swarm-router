@@ -113,7 +113,7 @@ packaging/scripts/macos-app-install.sh --source apps/netllm-mac/build/Stage/llm-
 
 When **llm-swarm-router** is under `/Applications/` (not a Stage/dev build):
 
-1. **Menubar → Updates → Check for Updates…** or wait for the hourly background check.
+1. **Menubar → Updates → Check for Updates…** or wait for the hourly background check. A release whose Mac download is still being built is shown as *being prepared* and is checked again every 10 minutes; it becomes an update once the DMG and its checksum are published.
 2. When an update is available, choose **Download Update** (verifies size + SHA256 sidecar when published).
 3. Choose **Install Update…** — the agent stops, the app quits, and the bundled `macos-app-install.sh` replaces the app and relaunches it.
 

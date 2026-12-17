@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+from datetime import UTC
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -458,19 +460,140 @@ async def test_unreadable_release_json_degrades() -> None:
     assert payload["error"] == "GitHub returned an unreadable release response"
 
 
-@pytest.mark.asyncio
-async def test_a_release_missing_this_platforms_asset_points_at_the_page() -> None:
+# ------------------------------------------------- released, not yet downloadable
+# release.yml attaches packages minutes after the release is public. A check in
+# that gap used to say "update available" and link the release page, and cached
+# that answer for 15 minutes.
+
+
+def _release_json_published(minutes_ago: float, drop: tuple[str, ...]) -> dict:
+    from datetime import datetime, timedelta
+
     data = _release_json("v0.5.3.0")
-    data["assets"] = [
-        a for a in data["assets"] if not a["name"].endswith((".deb", ".rpm"))
-    ]
+    published = datetime.now(UTC) - timedelta(minutes=minutes_ago)
+    data["published_at"] = published.strftime("%Y-%m-%dT%H:%M:%SZ")
+    data["assets"] = [a for a in data["assets"] if not a["name"].endswith(drop)]
+    return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drop",
+    [(".deb", ".rpm", ".deb.sha256", ".rpm.sha256"), (".deb.sha256",)],
+    ids=["no package", "package without its checksum"],
+)
+@pytest.mark.parametrize(
+    ("minutes_ago", "pending"), [(2, "preparing"), (7 * 60, "missing")]
+)
+async def test_a_release_without_its_package_is_pending_not_available(
+    drop: tuple[str, ...], minutes_ago: float, pending: str
+) -> None:
+    data = _release_json_published(minutes_ago, drop)
     client = AsyncMock()
     client.get.return_value = _json_response(200, data)
     payload = await _check("0.5.2.0", client)
-    assert payload["update_available"] is True
-    assert payload["asset_name"] is None
+    assert payload["update_available"] is False
+    assert payload["update_pending"] == pending
+    assert payload["latest"] == "0.5.3.0"
+    # The manual route: the page, never a package that cannot be verified.
     assert payload["download_url"] == data["html_url"]
+    assert payload["asset_name"] is None
     assert payload["sha256"] is None
+    assert payload["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_an_asset_still_uploading_is_not_there_yet() -> None:
+    data = _release_json_published(2, ())
+    for asset in data["assets"]:
+        asset["state"] = "open" if asset["name"].endswith(".deb") else "uploaded"
+    client = AsyncMock()
+    client.get.return_value = _json_response(200, data)
+    # `_check` reports dpkg and (through the same stub) rpm; the rpm must not
+    # stand in for a .deb on a dpkg host, so drop it.
+    data["assets"] = [a for a in data["assets"] if ".rpm" not in a["name"]]
+    payload = await _check("0.5.2.0", client)
+    assert payload["update_available"] is False
+    assert payload["update_pending"] == "preparing"
+
+
+@pytest.mark.asyncio
+async def test_a_pending_release_is_looked_up_again_before_the_next_poll() -> None:
+    """The dashboard re-checks after 10 minutes without `force`; a 15-minute
+    cache of "not attached yet" would have hidden the package from it."""
+    import time as _time
+
+    from netllm_core import update
+
+    client = AsyncMock()
+    client.get.return_value = _json_response(
+        200, _release_json_published(2, (".deb", ".rpm"))
+    )
+    await _check("0.5.2.0", client)
+    assert update._RELEASE_CACHE["expires_at"] <= _time.time() + 300
+
+
+@pytest.mark.asyncio
+async def test_a_complete_release_is_not_pending() -> None:
+    sidecar = MagicMock(status_code=200, text=f"{_DIGEST}  netllm_0.5.3.0_amd64.deb\n")
+    client = AsyncMock()
+    client.get.side_effect = [
+        _json_response(200, _release_json_published(2, ())),
+        sidecar,
+    ]
+    payload = await _check("0.5.2.0", client)
+    assert payload["update_available"] is True
+    assert payload["update_pending"] is None
+
+
+@pytest.mark.parametrize(
+    ("channel", "machine"),
+    [("homebrew", "x86_64"), ("source", "x86_64"), ("linux-systemd", "aarch64")],
+)
+def test_an_install_that_never_gets_a_package_is_never_pending(
+    channel: str, machine: str
+) -> None:
+    """Nothing is being prepared for these, so the release itself is the news."""
+    from dataclasses import replace
+
+    from netllm_core.update import pending_state
+
+    release = replace(_published_release(), assets=())
+    with (
+        patch("netllm_core.update.platform.machine", return_value=machine),
+        patch("netllm_core.update.sys.platform", "linux"),
+    ):
+        info = select_asset(release, install_method=channel)
+    assert pending_state(release, info) is None
+
+
+def test_pending_timings_agree_on_every_surface() -> None:
+    """Core, the dashboard and the macOS app each state these numbers."""
+    import re
+    from pathlib import Path
+
+    from netllm_core import update
+
+    root = Path(__file__).resolve().parents[1]
+    swift = (
+        root / "apps/netllm-mac/Sources/Updater/UpdateController.swift"
+    ).read_text()
+    js = (
+        root / "packages/netllm-agent/src/netllm_agent/static/dashboard.js"
+    ).read_text()
+
+    def number(pattern: str, text: str) -> int:
+        match = re.search(pattern + r"[^=\n]*= (\d+)", text)
+        assert match, pattern
+        return int(match.group(1))
+
+    assert number("let pendingWindowSeconds", swift) == update.PENDING_WINDOW_SECONDS
+    recheck = number("let pendingPollIntervalSeconds", swift)
+    assert number("const UPDATE_PENDING_POLL_MS", js) == recheck * 1000
+    assert number("let pollIntervalSeconds", swift) * 1000 == number(
+        "const UPDATE_POLL_MS", js
+    )
+    assert update._PENDING_CACHE_TTL_SECONDS < recheck
 
 
 @pytest.mark.asyncio
@@ -516,3 +639,63 @@ def test_app_auto_install_needs_a_dmg_and_a_checksum() -> None:
         payload = asyncio.run(build_update_check_payload(client, force=True))
     assert payload["download_url"] == data["html_url"]
     assert payload["can_auto_install"] is False
+
+
+# ------------------------------------------------------------ the release workflow
+
+
+def _check_release_assets(tmp_path, names: list[str]):  # noqa: ANN001, ANN202
+    """Run the workflow's check against a stub `gh` that lists `names`."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    stub = tmp_path / "gh"
+    listing = "\n".join(names)
+    stub.write_text(f"#!/usr/bin/env bash\ncat <<'LIST'\n{listing}\nLIST\n")
+    stub.chmod(0o755)
+    summary = tmp_path / "summary.md"
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        ["bash", str(root / "packaging/scripts/check-release-assets.sh"), "v0.5.3.0"],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_RUN_ID": "42",
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, summary
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="bash workflow script")
+def test_a_release_that_lost_its_mac_build_fails_the_run(tmp_path) -> None:  # noqa: ANN001
+    names = [a.name for a in _published_release().assets]
+    result, _ = _check_release_assets(tmp_path, names)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    # v0.5.3.3: build-macos was cancelled for want of a runner.
+    lost = [n for n in names if not n.startswith("llm-swarm-router")]
+    result, summary = _check_release_assets(tmp_path, lost)
+    assert result.returncode == 1
+    assert "::error" in result.stdout
+    assert "llm-swarm-router.dmg, llm-swarm-router.dmg.sha256" in result.stdout
+    assert "gh run rerun 42 --failed" in summary.read_text()
+
+
+def test_the_release_workflow_checks_assets_even_after_a_cancelled_build() -> None:
+    from pathlib import Path
+
+    import yaml
+
+    workflow = yaml.safe_load(
+        (
+            Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+        ).read_text()
+    )
+    job = workflow["jobs"]["verify-release-assets"]
+    assert job["if"].startswith("always()")
+    assert {"build-macos", "build-linux", "build-windows"} <= set(job["needs"])

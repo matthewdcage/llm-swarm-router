@@ -102,12 +102,7 @@ final class MenubarAppModel {
     var isRunning: Bool { server.isRunning }
 
     var hasUpdateBadge: Bool {
-        switch updateController.state {
-        case .available, .readyToInstall:
-            return true
-        default:
-            return false
-        }
+        updateController.availableRelease != nil
     }
 
     var statusTitle: String {

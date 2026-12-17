@@ -1,7 +1,8 @@
 import Foundation
 
 enum UpdateLogger {
-    private static let logURL: URL = {
+    /// Settable so tests do not write to the installed app's log.
+    static var logURL: URL = {
         let dir = AppConfig.appSupportURL().appendingPathComponent("logs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("update.log")
