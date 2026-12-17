@@ -169,4 +169,31 @@ final class KeepAwakeControllerTests: XCTestCase {
         }
         api.release(id)
     }
+
+    // MARK: - First-run config
+
+    private func welcomeConfig(at path: URL) throws -> String {
+        var config = AppConfig.load()
+        config.configPath = path
+        try config.save(bindHost: "127.0.0.1", port: 11400, autoStart: true, lanMode: true)
+        return try String(contentsOf: path, encoding: .utf8)
+    }
+
+    /// The agent reads a missing key as "updated from 0.5.3.x" and keeps the
+    /// Mac awake, so a new install has to say "off" itself.
+    func testNewConfigStatesKeepAwakeOff() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let text = try welcomeConfig(at: dir.appendingPathComponent("config.toml"))
+        XCTAssertTrue(text.contains("\nkeep_awake = \"off\"\n"), text)
+    }
+
+    func testExistingConfigIsNotGivenAKeepAwakeValue() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent("config.toml")
+        try "[agent]\nlisten = \"127.0.0.1:11400\"\n".write(to: path, atomically: true, encoding: .utf8)
+        XCTAssertFalse(try welcomeConfig(at: path).contains("keep_awake"))
+    }
 }

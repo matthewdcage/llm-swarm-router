@@ -111,7 +111,12 @@ OVERHEAD_MAX_ESTIMATE = 8192
 # speed. Measured live: oMLX on Apple Silicon ran ~1.5-3.5 requests' worth
 # of aggregate throughput, not 8. Also anchors the joint fit when samples
 # can't separate the single-stream rate from parallelism.
-PARALLEL_PRIOR: dict[str, float] = {"vllm": 8.0, "strata": 4.0, "omlx": 2.0}
+PARALLEL_PRIOR: dict[str, float] = {
+    "vllm": 8.0,
+    "strata": 4.0,
+    "basalt": 8.0,
+    "omlx": 2.0,
+}
 # Joint (single-stream rate, parallelism) fit over this many recent samples.
 FIT_WINDOW = 24
 # Uncontended samples are the only ones that pin the single-stream rate

@@ -575,4 +575,4 @@ def test_live_635_replay_then_bursts_never_stack_on_the_mini(
             picks[b.id] += 1
         assert lo <= picks[MBP] <= hi, (size, picks)
         for b in taken:
-            pool.release(b)
+            pool.release(b, est)

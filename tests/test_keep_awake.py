@@ -1096,6 +1096,96 @@ def test_cli_talks_to_a_running_agent(tmp_path: Path, monkeypatch: Any) -> None:
     assert "holding (h)" in result.output
 
 
+# --- updating a Mac that was always kept awake --------------------------------
+
+
+def _serve(path: Path, monkeypatch: Any, *, from_app: bool) -> str:
+    """Run `netllm serve` up to the point where the agent would listen, and
+    return the mode it would run with."""
+    from netllm_cli.commands import serve_lifecycle
+    from netllm_cli.main import app
+    from typer.testing import CliRunner
+
+    if from_app:
+        monkeypatch.setenv(DELEGATE_ENV, "macos-app")
+    else:
+        monkeypatch.delenv(DELEGATE_ENV, raising=False)
+    seen: list[str] = []
+
+    def create_app(cfg: NetllmConfig, **_: Any) -> object:
+        seen.append(cfg.agent.keep_awake)
+        return object()
+
+    def no_scan(coro: Any) -> list[Any]:
+        coro.close()
+        return []
+
+    monkeypatch.setattr(
+        "netllm_discovery.runtime.check_listen_port", lambda *a, **k: None
+    )
+    monkeypatch.setattr(serve_lifecycle.asyncio, "run", no_scan)
+    monkeypatch.setattr("netllm_agent.app.create_app", create_app)
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
+    result = CliRunner().invoke(app, ["serve", "-q", "--config", str(path)])
+    assert result.exit_code == 0, result.output
+    return seen[0]
+
+
+def _config_from_0_5_3(tmp_path: Path) -> Path:
+    """A fully saved config, as 0.5.3.x wrote it: every key but this one."""
+    from netllm_core.config import save_config
+
+    path = tmp_path / "config.toml"
+    save_config(NetllmConfig(), path)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept = [line for line in lines if not line.startswith("keep_awake")]
+    assert len(kept) == len(lines) - 1
+    path.write_text("".join(kept), encoding="utf-8")
+    return path
+
+
+def test_updated_mac_app_stays_awake_until_told_otherwise(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from netllm_core.config import load_config, save_config
+
+    path = _config_from_0_5_3(tmp_path)
+    assert _serve(path, monkeypatch, from_app=True) == "always"
+    # Saved, so Settings and the CLI show it, not just this process.
+    cfg = load_config(path)
+    assert cfg.agent.keep_awake == "always"
+
+    cfg.agent.keep_awake = "off"
+    save_config(cfg, path)
+    assert _serve(path, monkeypatch, from_app=True) == "off"
+    assert load_config(path).agent.keep_awake == "off"
+
+
+def test_an_agent_the_app_did_not_launch_is_left_alone(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    path = _config_from_0_5_3(tmp_path)
+    before = path.read_text(encoding="utf-8")
+    assert _serve(path, monkeypatch, from_app=False) == "off"
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_a_new_install_is_not_mistaken_for_an_update(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """The config the app's first-run wizard writes, read out of its source."""
+    import re
+
+    swift = (REPO / "apps/netllm-mac/Sources/Config/AppConfig.swift").read_text(
+        encoding="utf-8"
+    )
+    template = swift.split("lines = [\n", 1)[1].split("\n            ]\n", 1)[0]
+    lines = re.findall(r'^\s*"(.*)",$', template, flags=re.MULTILINE)
+    path = tmp_path / "config.toml"
+    path.write_text("\n".join(lines).replace('\\"', '"'), encoding="utf-8")
+    assert _serve(path, monkeypatch, from_app=True) == "off"
+
+
 # --- cross-language contract with the macOS app --------------------------------
 
 

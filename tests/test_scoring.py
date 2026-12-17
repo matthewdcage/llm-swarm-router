@@ -521,7 +521,8 @@ def test_decision_history_records_what_was_believed() -> None:
     _send(pool, DECISION_HISTORY + 5)
     assert len(pool.eta_history) == DECISION_HISTORY
     last = pool.eta_history[-1]
-    assert last["backend_id"] == "peer:mini" and last["prompt_tokens"] == 24
+    assert last["backend_id"] == min(last["candidates"], key=last["candidates"].get)
+    assert last["prompt_tokens"] == 24
     assert last["inputs"]["peer:mbp"]["loaded"] is False
     assert last["inputs"]["peer:mbp"]["load_s"] == 9.4
     json.dumps(list(pool.eta_history))

@@ -400,6 +400,21 @@ def parse_strata_state(health: Any = None, models: Any = None) -> list[ModelStat
     return out
 
 
+# -- Basalt -------------------------------------------------------------------
+
+
+def parse_basalt_state(health: Any = None, models: Any = None) -> list[ModelState]:
+    """Basalt ``/health`` (engine ``loaded``) + ``/v1/models`` (per-entry state).
+
+    Same payload shape as Strata (Basalt's server mirrors it), so the parse is
+    shared; only the ``engine`` tag differs.
+    """
+    rows = parse_strata_state(health, models)
+    for row in rows:
+        row.engine = "basalt"
+    return rows
+
+
 # -- fetch -------------------------------------------------------------------
 
 
@@ -482,4 +497,10 @@ async def poll_engine_state(
         if health is None and models is None:
             return None
         return parse_strata_state(health, models)
+    if provider == "basalt":
+        health = await _get_json(client, f"{root}/health", **kw)
+        models = await _get_json(client, f"{root}/v1/models", **kw)
+        if health is None and models is None:
+            return None
+        return parse_basalt_state(health, models)
     return None

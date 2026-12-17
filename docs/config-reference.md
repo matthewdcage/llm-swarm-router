@@ -52,6 +52,9 @@ Cloud/locality has two deliberate exceptions:
    then chooses the ordering: `"cloud"` (default) local-mesh-first,
    `"local"` cloud-first (`cloud_leads`), `"none"` no *automatic* fallback —
    though an explicit `allow_cloud = true` still opts a specific route in.
+   A `[cloud.providers.<id>]` entry with `enabled = false` is the same floor
+   for one vendor: it also closes the older route that uses a client's or the
+   environment's key.
 
 Within a layer, `local_only` is checked before `allow_cloud`: a source or
 scenario rule that sets both is local-only.

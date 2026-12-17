@@ -147,6 +147,9 @@ class ExhaustionContext:
     # Messages only: the resolved Anthropic key, "" when the request had
     # neither an ``x-api-key`` header nor ``ANTHROPIC_API_KEY``.
     api_key: str = ""
+    # Messages only: False when config switches the Anthropic route off, so
+    # supplying a key could not have helped.
+    cloud_route_open: bool = True
 
 
 def model_not_found_error(
@@ -205,6 +208,13 @@ def exhaustion_error(
     # surface has to answer that on its spec instead of inheriting whichever
     # side of an `is Surface.MESSAGES` test it happens to land on.
     if spec.exhaustion_message:
+        if not context.cloud_route_open:
+            # "Key required" and "no healthy backends" both send the caller
+            # after the wrong problem here. The model is simply not served.
+            not_found = model_not_found_error(context.pool, context.requested_model)
+            return AnthropicUpstreamError(
+                str(not_found), status_code=not_found.status_code
+            )
         if spec.missing_credential_message and not context.api_key:
             return AnthropicUpstreamError(
                 spec.missing_credential_message, status_code=401

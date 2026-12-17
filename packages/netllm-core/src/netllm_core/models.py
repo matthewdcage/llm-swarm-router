@@ -79,6 +79,7 @@ ProviderId = Literal[
     "vllm",
     "freetoken",
     "strata",
+    "basalt",
     "custom",
     "anthropic",
     "openai",

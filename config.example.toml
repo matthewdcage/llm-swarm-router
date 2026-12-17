@@ -41,7 +41,7 @@ advertise = true
 # freetoken (FreeToken `ft serve`, :1919) rejects `response_format`; netllm
 # forwards request bodies verbatim, so clients must not send it there.
 # netllm:generated:begin:local-provider-ids
-providers = ["omlx", "ollama", "lmstudio", "vllm", "freetoken", "strata"]
+providers = ["omlx", "ollama", "lmstudio", "vllm", "freetoken", "strata", "basalt"]
 # netllm:generated:end:local-provider-ids
 custom_endpoints = []
 # Base URLs discovery must never register — e.g. an unrelated service squatting
@@ -311,6 +311,10 @@ fallback_enabled = true
 # The one exception is upgrade: a provider that was ALREADY enabled keeps
 # working and is only warned about, because failover that has been serving
 # requests for months must not stop because this release grew a field.
+#
+# `enabled = false` on openai or anthropic also stops the older route that
+# uses OPENAI_API_KEY / ANTHROPIC_API_KEY, or a genuine key sent by a client,
+# without any entry here. Leaving the entry out keeps that route available.
 #
 # [cloud.providers.moonshot]
 # enabled = true
