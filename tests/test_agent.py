@@ -47,6 +47,19 @@ def test_ui_dashboard(client: TestClient) -> None:
     assert "dashboard.js" in resp.text
 
 
+def test_ui_files_are_checked_before_reuse(client: TestClient) -> None:
+    """A browser must not keep running an old dashboard after an upgrade."""
+    for path in ("/ui/", "/ui/dashboard.js", "/ui/pages/network.js"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "no-cache"
+    etag = client.get("/ui/dashboard.js").headers["etag"]
+    again = client.get("/ui/dashboard.js", headers={"if-none-match": etag})
+    assert again.status_code == 304
+    assert again.headers["cache-control"] == "no-cache"
+    assert again.content == b""
+
+
 def test_client_env_endpoint(client: TestClient) -> None:
     resp = client.get("/netllm/v1/client-env")
     assert resp.status_code == 200

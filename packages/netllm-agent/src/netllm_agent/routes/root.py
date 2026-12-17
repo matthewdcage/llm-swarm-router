@@ -9,10 +9,27 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from netllm_core.version import get_version
+from starlette.responses import Response
+from starlette.types import Scope
 
 from netllm_agent.routes.context import RouteContext
 
 _STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
+
+
+class _DashboardFiles(StaticFiles):
+    """The dashboard's files, which a browser must check before reusing.
+
+    Without a Cache-Control header a browser guesses how long a file stays
+    fresh, so after an upgrade it could keep running the old dashboard.js.
+    `no-cache` still lets it keep the file: each load asks with the file's
+    ETag and gets a body-less 304 when nothing changed.
+    """
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def register(ctx: RouteContext) -> None:
@@ -58,7 +75,9 @@ def register(ctx: RouteContext) -> None:
         }
 
     if _STATIC_DIR.is_dir():
-        app.mount("/ui", StaticFiles(directory=str(_STATIC_DIR), html=True), name="ui")
+        app.mount(
+            "/ui", _DashboardFiles(directory=str(_STATIC_DIR), html=True), name="ui"
+        )
 
     @app.get("/health")
     async def health() -> dict[str, str]:
