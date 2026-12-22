@@ -34,6 +34,7 @@ from netllm_core.models import (
 )
 from netllm_core.session_affinity import SESSION_KEY_MAX_LEN
 from netllm_core.source_identity import resolve_source
+from netllm_discovery.engine_identity import probe_engine_identity
 from netllm_discovery.engine_state import AUTHORITATIVE_PROVIDERS, poll_engine_state
 from netllm_discovery.local import (
     _is_loopback_target,
@@ -312,17 +313,26 @@ class BackendsMixin:
             if b.local and not b.cloud_provider and not b.id.startswith("peer:")
         }
 
-    async def poll_engine_states(self) -> int:
+    async def poll_engine_states(self, only: str | None = None) -> int:
         """One read-only probe pass over local engines into ``pool.model_state``.
 
         Returns the number of backends that answered. Never triggers
         inference (engine_state module contract). Failures leave the store
-        untouched: "no answer" is not "nothing loaded".
+        untouched: "no answer" is not "nothing loaded". ``only`` limits the
+        pass to one backend id and re-reads its engine build at once (the
+        bench uses it so a freshly loaded model's quantization is known
+        before the profile is fingerprinted).
+
+        The engine build (version, engine-wide quantization) is probed on a
+        slow clock (``EngineIdentityCache``), not on every pass, and a failed
+        probe keeps the last known build.
         """
         rows = [
             b
             for b in self.pool.backends
-            if b.enabled and b.id in self.local_state_backend_ids()
+            if b.enabled
+            and b.id in self.local_state_backend_ids()
+            and (only is None or b.id == only)
         ]
         if not rows:
             return 0
@@ -344,16 +354,40 @@ class BackendsMixin:
                     )
                 except Exception as exc:  # defensive: a parser bug must not
                     logger.debug("engine state poll %s failed: %s", b.id, exc)
-                    continue
-                if states is None:
-                    continue
-                answered += 1
-                self.pool.model_state.apply_probe(
-                    b.id,
-                    states,
-                    authoritative=b.provider in AUTHORITATIVE_PROVIDERS,
-                )
+                    states = None
+                if states is not None:
+                    answered += 1
+                    self.pool.model_state.apply_probe(
+                        b.id,
+                        states,
+                        authoritative=b.provider in AUTHORITATIVE_PROVIDERS,
+                    )
+                await self._refresh_engine_identity(b, client, force=only is not None)
         return answered
+
+    async def _refresh_engine_identity(
+        self, b: Backend, client: Any, *, force: bool = False
+    ) -> None:
+        """Probe (when due) and stamp one backend's engine build on its rows.
+
+        Never raises or blocks the poll for long: the probe has a short
+        timeout and is skipped until the cache says it is due. Rows made
+        later by passive samples pick the build up here on the next pass.
+        """
+        cache = self._engine_identity
+        try:
+            if force or cache.due(b.id, b.base_url):
+                ident = await probe_engine_identity(
+                    b.provider, b.base_url, client, api_key=b.resolve_api_key()
+                )
+                cache.record(b.id, b.base_url, ident)
+            ident = cache.get(b.id)
+            if ident:
+                self.pool.model_state.note_engine_identity(
+                    b.id, ident.version, ident.quantization
+                )
+        except Exception as exc:  # defensive: identity is best-effort
+            logger.debug("engine identity %s failed: %s", b.id, exc)
 
     def invalidate_local_scan_cache(self) -> None:
         """Drop the TTL-cached provider scan.

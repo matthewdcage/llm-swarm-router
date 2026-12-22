@@ -118,6 +118,7 @@ class ModelState:
     model: str                 # served id on that engine
     engine: str = ""           # serving source: "omlx" | "ollama" | "lmstudio" | "vllm" | "strata" | ...
     engine_version: str = ""   # when the engine reports one
+    quantization: str = ""     # "Q4_K_M" etc., when the engine reports it
     installed: bool = True     # on disk / in catalog
     loaded: bool | None = None # resident in memory; None = engine can't say
     context_len: int | None = None    # loaded context window (tokens)

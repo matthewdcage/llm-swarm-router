@@ -178,6 +178,7 @@ _STR_FIELDS = (
     "model",
     "engine",
     "engine_version",
+    "quantization",
     "source",
     "settings_fp",
 )
@@ -192,7 +193,11 @@ class ModelState:
     # Serving source ("omlx", "ollama", "lmstudio", "vllm", "strata", ...):
     # the same weights on two engines are two different routing targets.
     engine: str = ""
+    # Engine build (``"0.5.1"``, llama.cpp ``"b4567-abc123"``) and the weights'
+    # quantization (``"Q4_K_M"``) when the engine reports them; ``""`` = it
+    # cannot say. Both feed the settings fingerprint (``model_profile``).
     engine_version: str = ""
+    quantization: str = ""
     installed: bool | None = True
     # Resident in memory. None = the engine cannot say.
     loaded: bool | None = None
@@ -378,6 +383,23 @@ class ModelStateStore:
             existing.merge(state)
             existing.updated_epoch_s = state.updated_epoch_s or time.time()
             return existing
+
+    def note_engine_identity(
+        self, backend_id: str, version: str = "", quantization: str = ""
+    ) -> None:
+        """Stamp the engine's build (and engine-wide quantization) on every
+        row of one backend, including rows that only passive samples made.
+        Empty values change nothing; a quantization a row already has wins
+        (per-model facts beat the engine-wide one).
+        """
+        if not version and not quantization:
+            return
+        with self._lock:
+            for state in self.rows_for(backend_id):
+                if version:
+                    state.engine_version = version
+                if quantization and not state.quantization:
+                    state.quantization = quantization
 
     def apply_probe(
         self, backend_id: str, rows: Iterable[ModelState], *, authoritative: bool

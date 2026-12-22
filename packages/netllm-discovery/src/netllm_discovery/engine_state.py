@@ -81,6 +81,15 @@ def _items(body: dict[str, Any], key: str) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def _text(value: Any) -> str:
+    """A short identity string (version, quantization), or ``""``."""
+    if isinstance(value, dict):  # LM Studio v1: {"name": "Q4_K_M", ...}
+        value = value.get("name")
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    return str(value).strip()[:64]
+
+
 def _model_name(item: Any) -> str:
     if isinstance(item, str):
         return item
@@ -110,6 +119,7 @@ def parse_ollama_ps(body: Any) -> list[ModelState]:
             continue
         size = _int(item.get("size"))
         vram = _int(item.get("size_vram"))
+        details = item.get("details")
         state = ModelState(
             backend_id="",
             model=name,
@@ -117,6 +127,9 @@ def parse_ollama_ps(body: Any) -> list[ModelState]:
             installed=True,
             loaded=True,
             context_len=_int(item.get("context_length")),
+            quantization=_text(
+                details.get("quantization_level") if isinstance(details, dict) else None
+            ),
         )
         if size and vram is not None and vram < size:
             # Partial CPU offload — the main reason an Ollama row is slow.
@@ -166,6 +179,7 @@ def parse_lmstudio_models(body: Any) -> list[ModelState]:
                 installed=True,
                 loaded=loaded,
                 context_len=ctx,
+                quantization=_text(item.get("quantization")),
             )
         )
     return out
@@ -342,12 +356,14 @@ def parse_omlx_state(
         (name for name in (*real, *loaded) if loaded.get(name)),
         "",
     )
+    version = _text(status.get("version")) if isinstance(status, dict) else ""
     out: list[ModelState] = []
     for name, is_loaded in loaded.items():
         state = ModelState(
             backend_id="",
             model=name,
             engine="omlx",
+            engine_version=version,
             installed=True,
             loaded=is_loaded,
             context_len=context.get(name),
@@ -371,6 +387,8 @@ def parse_strata_state(health: Any = None, models: Any = None) -> list[ModelStat
     engine_loaded: bool | None = None
     if isinstance(health, dict) and "loaded" in health:
         engine_loaded = bool(health.get("loaded"))
+    # Not in any captured reply yet; read if a build adds it.
+    version = _text(health.get("version")) if isinstance(health, dict) else ""
     out: list[ModelState] = []
     if isinstance(models, dict):
         for item in _items(models, "data"):
@@ -393,6 +411,7 @@ def parse_strata_state(health: Any = None, models: Any = None) -> list[ModelStat
                     backend_id="",
                     model=str(item["id"]),
                     engine="strata",
+                    engine_version=version,
                     installed=True,
                     loaded=loaded,
                 )

@@ -86,17 +86,34 @@ class ProfilesMixin:
         state = self.pool.model_state.get(backend.id, model)
         engine = (state.engine if state and state.engine else "") or backend.provider
         version = state.engine_version if state else ""
+        if not version:
+            # A row made by passive samples before the next poll stamps it.
+            known = self._engine_identity.get(backend.id)
+            version = known.version if known else ""
         return engine, version
+
+    def _quantization_for(self, backend: Backend, model: str) -> str:
+        state = self.pool.model_state.get(backend.id, model)
+        if state and state.quantization:
+            return state.quantization
+        known = self._engine_identity.get(backend.id)
+        return known.quantization if known else ""
 
     def profile_settings(self, backend: Backend, model: str) -> dict[str, Any]:
         """Settings that change performance; any change → new fingerprint."""
         state = self.pool.model_state.get(backend.id, model)
-        return {
+        settings: dict[str, Any] = {
             "context_len": state.context_len if state else None,
             "max_concurrency": backend.max_concurrency,
             "api_format": backend.api_format,
             "base_url": backend.base_url,
         }
+        # Only when the engine reports it: an unknown quantization must not
+        # change the fingerprint of every profile that never had one.
+        quantization = self._quantization_for(backend, model)
+        if quantization:
+            settings["quantization"] = quantization
+        return settings
 
     def fingerprint_for(self, backend: Backend, model: str) -> str:
         engine, version = self._engine_for(backend, model)
@@ -169,6 +186,10 @@ class ProfilesMixin:
         if cold:
             steady = sorted(r.ttft_s for r in short)[len(short) // 2]
             load_s = max(0.0, warmup.ttft_s - steady)
+        # The model is loaded now: re-read the engine build and its
+        # quantization so the profile is fingerprinted with what ran, not
+        # with what the last poll saw before the load.
+        await self.poll_engine_states(only=backend.id)
         engine, version = self._engine_for(backend, model)
         settings = self.profile_settings(backend, model)
         profile = profile_from_runs(

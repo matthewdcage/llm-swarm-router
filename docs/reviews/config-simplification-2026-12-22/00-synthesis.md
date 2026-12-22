@@ -204,7 +204,7 @@ the conflicts around (05 §6).
 | Metrics: failures in the ledger | **Done.** `errors` per backend, model and route |
 | Metrics: served model and task class | **Done.** `router.windows.by_route` per (backend, served model, scenario) |
 | Metrics: unique bench prompt | **Done.** Per-run nonce; `BENCH_VERSION` 2 marks old profiles stale |
-| Metrics: `engine_version` and quantization in the fingerprint | **Deferred.** Needs a version probe per engine; nothing populates it today |
+| Metrics: `engine_version` and quantization in the fingerprint | **Done.** Per-engine probes on a 5-minute cache (`netllm_discovery.engine_identity`): version from Ollama, vLLM, oMLX, llama.cpp (`build_info`), SGLang; quantization from Ollama, LM Studio, llama.cpp, SGLang. LM Studio documents no version endpoint, and no Strata, Basalt or FreeToken reply we have captured carries one, so those record an empty version. A new build marks old profiles stale through the existing fingerprint check; `BENCH_VERSION` unchanged |
 | V5 `is_lan_listen` with a specific LAN IP | **Not started.** Changing it moves the LAN guards and defaults for existing binds; belongs with K4 (exposure control) |
 
 ## Decisions the owner needs to make

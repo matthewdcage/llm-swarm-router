@@ -18,6 +18,7 @@ from netllm_core.machine_profile import MachineProfile
 from netllm_core.model_profile import ProfileStore
 from netllm_core.models import NetllmConfig
 from netllm_core.pool import RouterPool
+from netllm_discovery.engine_identity import EngineIdentityCache
 from netllm_discovery.swarm import SwarmRegistry
 
 from netllm_agent.shard import BatchRequestLedger
@@ -132,6 +133,9 @@ class AgentServiceCore:
         self.profiles = ProfileStore()
         self._machine_profile: MachineProfile | None = None
         self._machine_ac_checked = 0.0
+        # Engine build per local backend (service/backends.py), re-read on a
+        # slow clock; feeds the profile fingerprint (service/profiles.py).
+        self._engine_identity = EngineIdentityCache()
         self._bench_lock = asyncio.Lock()
         self._auto_bench_failed: dict[tuple[str, str], float] = {}
         # agent.keep_awake (netllm_core.keep_awake). Constructing it touches
