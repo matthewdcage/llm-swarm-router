@@ -20,6 +20,7 @@ describes *what is built*.
 | [agent-singleton-hardening-plan.md](agent-singleton-hardening-plan.md) | Phase 1 done | One agent per host: flock lock, serve integration, systemd `--replace` |
 | [agent-singleton-as-built.md](agent-singleton-as-built.md) | Reference | Evidence map of singleton guards before/after Phase 1 |
 | [agent-singleton-acceptance.md](agent-singleton-acceptance.md) | Reference | Manual and automated acceptance gates |
+| [engine-console-merge-plan.md](engine-console-merge-plan.md) | Planned | Merge the Strata Engine Bench Console into netllm: engine metrics (SGLang, llama.cpp, FreeToken, Basalt, Strata), host and GPU sampling and inventory on each OS, GPU modes, harness expansion. Findings, reference, phases, decisions |
 
 ## Related docs (repo root `docs/`)
 

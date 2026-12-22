@@ -20,6 +20,7 @@ User-facing install, troubleshoot, editor wiring, platform matrix, CI/release, a
 | Developer plans | `dev-docs/` — phased intent docs (e.g. agent singleton hardening) |
 | Architecture & audit | `architecture/` (diagrams, dependency map, findings register) |
 | Closure / release planning | `closure-roadmap-2026-08-03.md` (open items, adversarial PR reviews, merge path) |
+| Point-in-time reviews | `reviews/<topic>-YYYY-MM-DD/` — multi-investigator evidence reports + synthesis + review board (e.g. [config simplification 2026-12-22](reviews/config-simplification-2026-12-22/00-synthesis.md)); review-only, no implementation status |
 | Dashboard redesign gap spec | `ui-redesign-feature-spec.md` (94 gaps → 12 features `UI-0`…`UI-12`, tranched; §5 lists gaps to close by changing the design) |
 
 Parent rail: [../AGENTS.md](../AGENTS.md).
@@ -59,7 +60,8 @@ Parent rail: [../AGENTS.md](../AGENTS.md).
 | [`release-notes/`](release-notes/) | Versioned release notes (no AGENTS.md — filenames are the index) |
 | [`solutions/`](solutions/) | Durable QA and workflow learnings |
 | [`dev-docs/`](dev-docs/) | Developer plans (phased intent; update status when phases land) |
+| [`reviews/`](reviews/) | Dated review bundles (no AGENTS.md — folder names are the index; `build_board.py` regenerates each board) |
 
 Nested folders are content collections; add child AGENTS.md only if a subtree gains its own release or editorial workflow.
 
-Updated: 2026-08-11 (config-guards-audit cross-ref for dashboard save scoping)
+Updated: 2026-12-22 (reviews/ bundle: config simplification review)

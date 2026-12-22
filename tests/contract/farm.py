@@ -202,6 +202,12 @@ class _FarmByteStream(httpx.SyncByteStream, httpx.AsyncByteStream):
 _NO_SDK_RETRY = {"x-should-retry": "false", "retry-after": "0"}
 
 
+# Read-only engine identity endpoints (Ollama, vLLM, llama.cpp, SGLang).
+_ENGINE_IDENTITY_PATHS = frozenset(
+    {"/api/version", "/version", "/props", "/server_info", "/get_server_info"}
+)
+
+
 class FakeFarm:
     """Scriptable fake backend farm behind the patched httpx transports."""
 
@@ -311,6 +317,12 @@ class FakeFarm:
         if request.method == "GET" and path.endswith("/health"):
             self.probes.append((backend.name, request.method, path))
             return httpx.Response(200, json={"status": "ok"})
+        if request.method == "GET" and path in _ENGINE_IDENTITY_PATHS:
+            # Engine build probes (netllm_discovery.engine_identity): not
+            # inference, so never a recorded upstream call. A farm backend
+            # reports no build, like an engine with no version endpoint.
+            self.probes.append((backend.name, request.method, path))
+            return httpx.Response(404, json={"error": "not found"})
 
         body: Any = None
         raw = request.read()

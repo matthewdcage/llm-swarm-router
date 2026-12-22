@@ -807,6 +807,22 @@ function networkSecuritySection(root) {
 
   const actions = el("div", "row");
   actions.appendChild(button("Copy join command", "secondary small", networkCopyJoinCommand));
+  if (tokenSet) {
+    // Sends cluster_token = "" on Save, which the agent reads as "remove"
+    // and answers with an open-LAN warning. Until this existed no surface
+    // could remove a token (review 2026-12-22 V3).
+    const removeBtn = button("Remove token", "secondary small", () => {
+      state.configDraft.swarm._clear_cluster_token = true;
+      tokenInput.value = "";
+      state.configDraft.swarm._cluster_token = "";
+      tokenInput.placeholder = "Token will be removed on Save";
+      removeBtn.disabled = true;
+      markDirty();
+    });
+    removeBtn.title =
+      "Remove the cluster token on Save. This agent then accepts traffic from any machine on the LAN; remove it on the other machines too.";
+    actions.appendChild(removeBtn);
+  }
   body.appendChild(actions);
 
   networkConfigField(body, "swarm", "require_token_for_inference", {

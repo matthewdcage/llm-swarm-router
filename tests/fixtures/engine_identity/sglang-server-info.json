@@ -1,0 +1,1 @@
+{"model_path": "meta-llama/Llama-3.1-8B-Instruct", "quantization": "fp8", "context_length": 8192, "version": "0.5.2", "launch_command": "python -m sglang.launch_server ...", "frontend": "python"}

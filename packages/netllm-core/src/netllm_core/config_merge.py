@@ -415,18 +415,29 @@ def apply_config_patch(cfg: NetllmConfig, patch: dict[str, Any]) -> NetllmConfig
 
     if "swarm" in patch and isinstance(patch["swarm"], dict):
         swarm_patch = patch["swarm"]
-        token_val = swarm_patch.get("cluster_token")
-        if token_val is None or token_val == "":
-            current["swarm"]["cluster_token"] = cfg.swarm.cluster_token
+        # Write-only secret. Omitted or null keeps the stored token: the
+        # dashboard never receives it, so it leaves the field out unless the
+        # user typed a new one. An explicit "" removes it: the only writers
+        # that send "" are macOS Settings ("Require cluster token" off) and
+        # `netllm config import`, which round-trip the real value, so "" is
+        # a decision, not an unknown. Treating "" as "keep" made the token
+        # impossible to remove from any surface (review 2026-12-22 V3).
+        if "cluster_token" in swarm_patch:
+            token_val = swarm_patch.get("cluster_token")
+            current["swarm"]["cluster_token"] = (
+                cfg.swarm.cluster_token if token_val is None else str(token_val).strip()
+            )
         else:
-            current["swarm"]["cluster_token"] = str(token_val)
+            current["swarm"]["cluster_token"] = cfg.swarm.cluster_token
 
     if "agent" in patch and isinstance(patch["agent"], dict):
-        agent_patch = patch["agent"]
-        if "agent_id" not in agent_patch:
-            current["agent"]["agent_id"] = cfg.agent.agent_id
-        if "hostname" not in agent_patch:
-            current["agent"]["hostname"] = cfg.agent.hostname
+        # Server-owned identity (read_only in the schema): never taken from a
+        # patch. `netllm config export | netllm config import` between two
+        # machines used to copy the source's agent_id, and two nodes sharing
+        # one id drop each other's heartbeats as their own
+        # (swarm_tasks.handle_heartbeat). Review 2026-12-22.
+        current["agent"]["agent_id"] = cfg.agent.agent_id
+        current["agent"]["hostname"] = cfg.agent.hostname
 
     if "routing" in patch and isinstance(patch["routing"], dict):
         routing_patch = patch["routing"]

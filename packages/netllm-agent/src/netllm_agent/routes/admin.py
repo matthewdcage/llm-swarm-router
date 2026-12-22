@@ -151,16 +151,25 @@ def register(ctx: RouteContext) -> None:
             raise HTTPException(status_code=404, detail="unknown cloud provider")
 
         from netllm_core.cloud_verification import record_verification
-        from netllm_core.models import CloudProviderConfig, save_config
+        from netllm_core.models import (
+            CloudProviderConfig,
+            NetllmConfig,
+            update_config_file,
+        )
 
-        provider_cfg = cfg.cloud.providers.get(provider_id)
-        if provider_cfg is None:
-            provider_cfg = CloudProviderConfig()
-            cfg.cloud.providers[provider_id] = provider_cfg
-        record_verification(provider_cfg, payload)
+        def record(target: NetllmConfig) -> None:
+            provider_cfg = target.cloud.providers.get(provider_id)
+            if provider_cfg is None:
+                provider_cfg = CloudProviderConfig()
+                target.cloud.providers[provider_id] = provider_cfg
+            record_verification(provider_cfg, payload)
+
+        record(cfg)
         persisted = False
         if config_path is not None:
-            save_config(cfg, config_path)
+            # The file, not `cfg`: a check must not revert edits macOS
+            # Settings or the CLI saved since this agent started.
+            update_config_file(config_path, cfg, record)
             persisted = True
         # The live config object is updated either way, so a check still
         # survives a page reload on an agent started without a config file
@@ -279,12 +288,14 @@ def register(ctx: RouteContext) -> None:
         patch = await request.json()
         if not isinstance(patch, dict):
             raise HTTPException(status_code=400, detail="Expected JSON object")
-        listen_before = cfg.agent.listen
+        # Saved on top of the file, hot-applied on top of `cfg` below: the two
+        # can differ (see config_patch_base), and neither may overwrite the
+        # other. needs_restart compares against the file's listen, so a
+        # `serve --host` override does not make every save ask for a restart.
         result = save_config_patch(
             config_patch_base(cfg, patch, config_path),
             patch,
             config_path=config_path,
-            listen_before=listen_before,
         )
         merged = apply_config_patch(cfg, patch)
         cfg.agent = merged.agent

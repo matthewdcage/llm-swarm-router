@@ -15,6 +15,7 @@ Committed planning documents for multi-phase netllm work. Unlike `.cursor/plans/
 | `agent-singleton-hardening-plan.md` | Singleton lock program (phases 0–5) |
 | `agent-singleton-as-built.md` | `file:line` evidence for guards |
 | `agent-singleton-acceptance.md` | Verification checklist |
+| `engine-console-merge-plan.md` | Engine console merge scoping: findings, reference, phases 0–8, decisions D1–D13 |
 
 ## Local Contracts
 

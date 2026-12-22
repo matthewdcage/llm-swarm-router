@@ -31,11 +31,12 @@ from netllm_core.known_harnesses import KNOWN_HARNESSES
 from netllm_core.local_providers import api_key_env_for
 from netllm_core.models import (
     NetllmConfig,
+    config_file_base,
     default_config_path,
     is_lan_listen,
     listen_port,
-    load_config,
     save_config,
+    update_config_file,
 )
 from netllm_core.platform import (
     is_browser_safe_local_request,
@@ -829,22 +830,17 @@ def apply_config_patch(
 def config_patch_base(
     cfg: NetllmConfig, patch: dict[str, Any], config_path: Path | None
 ) -> NetllmConfig:
-    """The config a patch is written on top of: `cfg` (this process's copy),
-    except for a patch that only sets `agent.keep_awake`, which goes on top of
-    the file.
+    """The config a dashboard patch is saved on top of: the config file.
 
-    The menu bar toggle and `netllm keep-awake` send that patch at any time,
-    including after macOS Settings saved other edits to the file that this
-    process has not loaded yet (they wait for a restart). Writing `cfg` back
-    would silently drop those edits.
+    Not `cfg`, this process's copy. macOS Settings and the CLI write the file
+    and wait for a restart, so `cfg` can be older than the file, and writing
+    it back would silently revert their edits. `cfg` also holds values that
+    exist only for this process (`serve --host`, a strategy adopted from the
+    gateway). The caller hot-applies the same patch onto `cfg` separately.
+    See `netllm_core.models.config_file_base`.
     """
-    agent_patch = patch.get("agent")
-    if set(patch) != {"agent"} or not isinstance(agent_patch, dict):
-        return cfg
-    path = config_path or default_config_path()
-    if set(agent_patch) != {"keep_awake"} or not path.is_file():
-        return cfg
-    return load_config(path)
+    del patch  # every patch is based on the file; kept for the call signature
+    return config_file_base(config_path or default_config_path(), cfg)
 
 
 def save_config_patch(
@@ -936,7 +932,7 @@ async def peers_scan_payload(
     warnings: list[str] = []
     if save and found and config_path is not None:
         existing = {p.rstrip("/") for p in cfg.swarm.peers}
-        added = 0
+        new_urls: list[str] = []
         skipped_self = 0
         for peer in found:
             url = str(peer.get("listen_url", "")).rstrip("/")
@@ -945,14 +941,20 @@ async def peers_scan_payload(
             if peer.get("self") or url in own:
                 skipped_self += 1
                 continue
-            cfg.swarm.peers.append(url)
+            new_urls.append(url)
             existing.add(url)
-            added += 1
         if skipped_self:
             warnings.append(f"Skipped {skipped_self} peer URL(s) matching this agent")
-        if added:
-            save_config(cfg, config_path)
-            warnings.append(f"Added {added} peer URL(s) to config")
+        if new_urls:
+
+            def add_peers(target: NetllmConfig) -> None:
+                have = {p.rstrip("/") for p in target.swarm.peers}
+                target.swarm.peers.extend(u for u in new_urls if u not in have)
+
+            add_peers(cfg)
+            # The file, not `cfg` (see netllm_core.models.config_file_base).
+            update_config_file(config_path, cfg, add_peers)
+            warnings.append(f"Added {len(new_urls)} peer URL(s) to config")
 
     return {"ok": True, "peers": found, "warnings": warnings}
 

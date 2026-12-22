@@ -1,0 +1,835 @@
+{
+ "nodes": [
+  {
+   "id": "col-q",
+   "type": "text",
+   "text": "# Owner's questions",
+   "x": 0,
+   "y": 0,
+   "width": 360,
+   "height": 100
+  },
+  {
+   "id": "col-v",
+   "type": "text",
+   "text": "# Verified evidence",
+   "x": 500,
+   "y": 0,
+   "width": 360,
+   "height": 100
+  },
+  {
+   "id": "col-t",
+   "type": "text",
+   "text": "# Cross-cutting themes",
+   "x": 1000,
+   "y": 0,
+   "width": 360,
+   "height": 100
+  },
+  {
+   "id": "col-p",
+   "type": "text",
+   "text": "# Paths (combinable)",
+   "x": 1500,
+   "y": 0,
+   "width": 360,
+   "height": 100
+  },
+  {
+   "id": "col-s",
+   "type": "text",
+   "text": "# Recommended sequence",
+   "x": 2000,
+   "y": 0,
+   "width": 360,
+   "height": 100
+  },
+  {
+   "id": "col-d",
+   "type": "text",
+   "text": "# Owner decisions",
+   "x": 2500,
+   "y": 0,
+   "width": 360,
+   "height": 100
+  },
+  {
+   "id": "q1",
+   "type": "text",
+   "text": "## Conflicting configs are easy\n\nExcellent control, but easy to create conflicting configs on one machine or across the swarm. Guards? Simplify?",
+   "x": 0,
+   "y": 140,
+   "width": 360,
+   "height": 182,
+   "color": "6"
+  },
+  {
+   "id": "q2",
+   "type": "text",
+   "text": "## Learn the best models from data\n\nCollect real data and cache metrics: best working models over all time, recent history, per configuration and engine.",
+   "x": 0,
+   "y": 362,
+   "width": 360,
+   "height": 182,
+   "color": "6"
+  },
+  {
+   "id": "q3",
+   "type": "text",
+   "text": "## Swarm settings are complicated\n\nManaging swarm settings still feels complicated.",
+   "x": 0,
+   "y": 584,
+   "width": 360,
+   "height": 158,
+   "color": "6"
+  },
+  {
+   "id": "q4",
+   "type": "text",
+   "text": "## Consolidate coupled settings?\n\nShould settings that affect each other live on the same page(s), or not?",
+   "x": 0,
+   "y": 782,
+   "width": 360,
+   "height": 158,
+   "color": "6"
+  },
+  {
+   "id": "v1",
+   "type": "text",
+   "text": "## V1 · Web Save reverts Mac/CLI edits\n\nDashboard merges its patch onto the agent's in-memory config and writes the whole file. Edits saved to disk by macOS or the CLI since the agent started are lost. Discover, cloud Verify and peer Scan & save do the same.\nadmin.py:829-895\n\n[[01-config-interaction-matrix.md|01]] · [[05-ui-information-architecture.md|05]]",
+   "x": 500,
+   "y": 140,
+   "width": 360,
+   "height": 254,
+   "color": "1"
+  },
+  {
+   "id": "v2",
+   "type": "text",
+   "text": "## V2 · “Add policy” makes routing local-only\n\nA matching policy without allow_cloud sets local_only, which drops LAN peers too, not just cloud. Both UIs' default draft matches all OpenAI-format traffic.\nrouting_policy.py:130-138 · pool.py:878\n\n[[01-config-interaction-matrix.md|01]]",
+   "x": 500,
+   "y": 434,
+   "width": 360,
+   "height": 254,
+   "color": "1"
+  },
+  {
+   "id": "v3",
+   "type": "text",
+   "text": "## V3 · Cluster token can't be removed\n\nAn empty value means “keep”; the macOS “Require token” off switch is a silent no-op.\nconfig_merge.py:416-422\n\n[[01-config-interaction-matrix.md|01]] · [[04-swarm-settings.md|04]]",
+   "x": 500,
+   "y": 728,
+   "width": 360,
+   "height": 206,
+   "color": "1"
+  },
+  {
+   "id": "v4",
+   "type": "text",
+   "text": "## V4 · Adopted gateway strategy persisted (F-149)\n\nA peer copies the gateway strategy at runtime; the next dashboard Save writes it to disk, contrary to “never persisted”.\nservice/core.py:200-208\n\n[[01-config-interaction-matrix.md|01]] · [[04-swarm-settings.md|04]] · [[06-prior-plans-reconciliation.md|06]]",
+   "x": 500,
+   "y": 974,
+   "width": 360,
+   "height": 230,
+   "color": "1"
+  },
+  {
+   "id": "v5",
+   "type": "text",
+   "text": "## V5 · Specific LAN IP bind not seen as LAN\n\nis_lan_listen only knows wildcard binds, so LAN guards, doctor checks and LAN defaults are skipped.\nmodels.py:864-872\n\n[[01-config-interaction-matrix.md|01]]",
+   "x": 500,
+   "y": 1244,
+   "width": 360,
+   "height": 206,
+   "color": "1"
+  },
+  {
+   "id": "v6",
+   "type": "text",
+   "text": "## V6 · Five cloud switches, one dead\n\ncloud.enabled, fallback, fallback_enabled, cloud_priority (read nowhere) and routing.allow_remote overlap; the Cloud page misstates the default.\nmodels.py:617\n\n[[01-config-interaction-matrix.md|01]] · [[05-ui-information-architecture.md|05]]",
+   "x": 500,
+   "y": 1490,
+   "width": 360,
+   "height": 230,
+   "color": "2"
+  },
+  {
+   "id": "v7",
+   "type": "text",
+   "text": "## V7 · Metrics are rich but forgotten\n\nLongest window 24 h, in memory only; failures never reach the ledger; served model not recorded; config fingerprint is thin and overwritten.\ntelemetry.py:172 · accounting.py:388-419\n\n[[03-metrics-and-model-leaderboard.md|03]] · [[06-prior-plans-reconciliation.md|06]]",
+   "x": 500,
+   "y": 1760,
+   "width": 360,
+   "height": 230,
+   "color": "2"
+  },
+  {
+   "id": "v8",
+   "type": "text",
+   "text": "## V8 · Heartbeats carry config; receiver drops it\n\nPools, aliases, cloud policy and token state are already on the wire; only strategy/scoring/capacity/version are compared.\nstatus.py:161-254 · swarm_tasks.py:97-131\n\n[[04-swarm-settings.md|04]]",
+   "x": 500,
+   "y": 2030,
+   "width": 360,
+   "height": 230,
+   "color": "2"
+  },
+  {
+   "id": "e1",
+   "type": "text",
+   "text": "## Config history: 55 versions, hand-backed-up\n\n31 changes in the last 13 days. Aliases changed in 25 of 54 versions, pool models in 21, backend rows in 19. Thresholds went in circles (spillover cap 12→2→8→32→8).\n\n[[02-live-evidence-config-history.md|02]]",
+   "x": 500,
+   "y": 2300,
+   "width": 360,
+   "height": 206,
+   "color": "2"
+  },
+  {
+   "id": "e2",
+   "type": "text",
+   "text": "## Most of the config points at nothing\n\nOnly 9 of 45 model names in aliases and pools are served by an online node; 5 of 9 enabled backends refuse connections; doctor still reports OK.\n\n[[02-live-evidence-config-history.md|02]]",
+   "x": 500,
+   "y": 2546,
+   "width": 360,
+   "height": 206,
+   "color": "2"
+  },
+  {
+   "id": "e3",
+   "type": "text",
+   "text": "## 16 of 16 contradictory configs accepted\n\nGuards are four write-path checks, not a semantic validator; extra=\"allow\" lets key typos load silently. 27 silent conflicts catalogued.\n\n[[01-config-interaction-matrix.md|01]]",
+   "x": 500,
+   "y": 2792,
+   "width": 360,
+   "height": 182,
+   "color": "2"
+  },
+  {
+   "id": "t1",
+   "type": "text",
+   "text": "## Writers conflict before users do\n\nSix code paths write config.toml from two bases (in-memory vs disk) with no revision check. Fix the writer before redesigning pages.\n\n[[01-config-interaction-matrix.md|01]] · [[05-ui-information-architecture.md|05]]",
+   "x": 1000,
+   "y": 140,
+   "width": 360,
+   "height": 182,
+   "color": "5"
+  },
+  {
+   "id": "t2",
+   "type": "text",
+   "text": "## Guards check writes, not meaning\n\nNo lint for inert settings, contradictory pairs, or references to models/hosts nobody serves.\n\n[[01-config-interaction-matrix.md|01]] · [[02-live-evidence-config-history.md|02]] · [[06-prior-plans-reconciliation.md|06]]",
+   "x": 1000,
+   "y": 362,
+   "width": 360,
+   "height": 158,
+   "color": "5"
+  },
+  {
+   "id": "t3",
+   "type": "text",
+   "text": "## User hand-tunes what the router could measure\n\nAliases used as fallback chains; pool membership edited after failures; thresholds tuned by hand. The numbers exist but are discarded.\n\n[[02-live-evidence-config-history.md|02]] · [[03-metrics-and-model-leaderboard.md|03]]",
+   "x": 1000,
+   "y": 560,
+   "width": 360,
+   "height": 182,
+   "color": "5"
+  },
+  {
+   "id": "t4",
+   "type": "text",
+   "text": "## “What answers model X?” spans six pages\n\nEndpoints, pools, aliases, policies, source rewrites and cloud fallback, with no resolver preview (“Try this rule” is permanently disabled).\n\n[[05-ui-information-architecture.md|05]] · [[01-config-interaction-matrix.md|01]]",
+   "x": 1000,
+   "y": 782,
+   "width": 360,
+   "height": 182,
+   "color": "5"
+  },
+  {
+   "id": "t5",
+   "type": "text",
+   "text": "## Swarm intent is global, settings are per node\n\nNothing synced except a runtime strategy copy; “secure” means four things; token mismatch fails silently.\n\n[[04-swarm-settings.md|04]]",
+   "x": 1000,
+   "y": 1004,
+   "width": 360,
+   "height": 182,
+   "color": "5"
+  },
+  {
+   "id": "t6",
+   "type": "text",
+   "text": "## One decision split into many knobs\n\nCloud = 5 switches; concurrency = 5 caps on 4 pages; mesh role = 3 booleans.\n\n[[01-config-interaction-matrix.md|01]]",
+   "x": 1000,
+   "y": 1226,
+   "width": 360,
+   "height": 158,
+   "color": "5"
+  },
+  {
+   "id": "p1",
+   "type": "text",
+   "text": "## Path 1 · Make it safe (M)\n\nOne writer + revision check (409 on stale) · in-product config history & rollback · semantic + dead-reference lint in apply_config_guards and doctor · pending-changes drawer · swarm drift panel from heartbeat data.\n\n[[01-config-interaction-matrix.md|01]] · [[04-swarm-settings.md|04]] · [[05-ui-information-architecture.md|05]]",
+   "x": 1500,
+   "y": 140,
+   "width": 360,
+   "height": 230,
+   "color": "4"
+  },
+  {
+   "id": "p2",
+   "type": "text",
+   "text": "## Path 2 · Let data decide (M→L)\n\nPhase 0 metric fixes → SQLite rollups keyed by model × engine × node × config fingerprint (lifetime/7d/24h) → /leaderboard API, CLI, dashboard (several boards, not one score) → gateway-merged mesh view + light probes → recommendations as config diffs; opt-in error-rate penalty only.\n\n[[03-metrics-and-model-leaderboard.md|03]]",
+   "x": 1500,
+   "y": 410,
+   "width": 360,
+   "height": 254,
+   "color": "4"
+  },
+  {
+   "id": "p3",
+   "type": "text",
+   "text": "## Path 3 · Consolidate concepts (L)\n\nIntent-level controls via migrations: cloud mode enum, policy locality=inherit, mesh role, exposure (local / open LAN / secured), one Capacity panel, one Endpoints list · Models workspace with per-node resolution + stats · swarm modes + one invite + overlapping token rotation.\n\n[[01-config-interaction-matrix.md|01]] · [[04-swarm-settings.md|04]] · [[05-ui-information-architecture.md|05]]",
+   "x": 1500,
+   "y": 704,
+   "width": 360,
+   "height": 254,
+   "color": "4"
+  },
+  {
+   "id": "p4",
+   "type": "text",
+   "text": "## Path 4 · Gateway-owned desired state (L) — hold\n\nMost powerful, but on an open LAN the unauthenticated heartbeat becomes a remote-config channel. Revisit only if drift data shows real divergence; ship “Copy from gateway” first.\n\n[[04-swarm-settings.md|04]]",
+   "x": 1500,
+   "y": 998,
+   "width": 360,
+   "height": 206,
+   "color": "3"
+  },
+  {
+   "id": "px",
+   "type": "text",
+   "text": "## Not recommended: refuse conflicting peers\n\nReverses the written “advisory, nothing refuses a peer” decision (update.py:182). ~30 other rejected/deferred ideas are listed in report 06 §3.\n\n[[06-prior-plans-reconciliation.md|06]]",
+   "x": 1500,
+   "y": 1244,
+   "width": 360,
+   "height": 182,
+   "color": "3"
+  },
+  {
+   "id": "s0",
+   "type": "text",
+   "text": "## Phase 0 · Bug fixes (S each)\n\nV1 writer clobber · V2 policy default · V3 token removal · V4 / F-149 · agent_id cloned by export|import · metrics Phase 0 (failures, served model, task class, fingerprint, unique bench prompt).",
+   "x": 2000,
+   "y": 140,
+   "width": 360,
+   "height": 230,
+   "color": "4"
+  },
+  {
+   "id": "s1",
+   "type": "text",
+   "text": "## Phase 1 · Path 1\n\nMakes every later change safe, previewable and reversible.",
+   "x": 2000,
+   "y": 410,
+   "width": 360,
+   "height": 158,
+   "color": "4"
+  },
+  {
+   "id": "s2",
+   "type": "text",
+   "text": "## Phase 2 · Path 2\n\nRead-only leaderboard first, then recommendations through the Phase 1 drawer.",
+   "x": 2000,
+   "y": 608,
+   "width": 360,
+   "height": 158,
+   "color": "4"
+  },
+  {
+   "id": "s3",
+   "type": "text",
+   "text": "## Phase 3 · Path 3\n\nNeeds Phase 1 preview/rollback and Phase 2 stats on the Models page to be worth it.",
+   "x": 2000,
+   "y": 806,
+   "width": 360,
+   "height": 158,
+   "color": "4"
+  },
+  {
+   "id": "s4",
+   "type": "text",
+   "text": "## Later\n\nPath 4 if drift data justifies it; Simple/Expert mode once recommendations exist.",
+   "x": 2000,
+   "y": 1004,
+   "width": 360,
+   "height": 158,
+   "color": "3"
+  },
+  {
+   "id": "d1",
+   "type": "text",
+   "text": "## Single settings surface?\n\n/ui/ as the one surface with macOS embedding it (F-146), or two hand-written UIs at parity (PROGRAM.md §6.6)? Sets the cost of Path 3.\n\n[[06-prior-plans-reconciliation.md|06]]",
+   "x": 2500,
+   "y": 140,
+   "width": 360,
+   "height": 182,
+   "color": "6"
+  },
+  {
+   "id": "d2",
+   "type": "text",
+   "text": "## What does “best model” mean?\n\nFastest, most reliable, tool use, per task class? Recommended: several leaderboards, not one score.\n\n[[03-metrics-and-model-leaderboard.md|03]]",
+   "x": 2500,
+   "y": 362,
+   "width": 360,
+   "height": 182,
+   "color": "6"
+  },
+  {
+   "id": "d3",
+   "type": "text",
+   "text": "## Recommend or auto-apply?\n\nRecommended: recommend only, plus an opt-in error-rate penalty.\n\n[[03-metrics-and-model-leaderboard.md|03]]",
+   "x": 2500,
+   "y": 584,
+   "width": 360,
+   "height": 158,
+   "color": "6"
+  },
+  {
+   "id": "d4",
+   "type": "text",
+   "text": "## Flip routing.scoring to eta?\n\nPast its promised date; the macOS scoring picker is the gate.\n\n[[06-prior-plans-reconciliation.md|06]]",
+   "x": 2500,
+   "y": 782,
+   "width": 360,
+   "height": 158,
+   "color": "6"
+  },
+  {
+   "id": "d5",
+   "type": "text",
+   "text": "## Metrics budget\n\nRetention period and how much idle GPU time probes may use.\n\n[[03-metrics-and-model-leaderboard.md|03]]",
+   "x": 2500,
+   "y": 980,
+   "width": 360,
+   "height": 158,
+   "color": "6"
+  },
+  {
+   "id": "file-00",
+   "type": "file",
+   "file": "docs/reviews/config-simplification-2026-12-22/00-synthesis.md",
+   "x": 0,
+   "y": 3174,
+   "width": 380,
+   "height": 400
+  },
+  {
+   "id": "file-01",
+   "type": "file",
+   "file": "docs/reviews/config-simplification-2026-12-22/01-config-interaction-matrix.md",
+   "x": 420,
+   "y": 3174,
+   "width": 380,
+   "height": 400
+  },
+  {
+   "id": "file-02",
+   "type": "file",
+   "file": "docs/reviews/config-simplification-2026-12-22/02-live-evidence-config-history.md",
+   "x": 840,
+   "y": 3174,
+   "width": 380,
+   "height": 400
+  },
+  {
+   "id": "file-03",
+   "type": "file",
+   "file": "docs/reviews/config-simplification-2026-12-22/03-metrics-and-model-leaderboard.md",
+   "x": 1260,
+   "y": 3174,
+   "width": 380,
+   "height": 400
+  },
+  {
+   "id": "file-04",
+   "type": "file",
+   "file": "docs/reviews/config-simplification-2026-12-22/04-swarm-settings.md",
+   "x": 1680,
+   "y": 3174,
+   "width": 380,
+   "height": 400
+  },
+  {
+   "id": "file-05",
+   "type": "file",
+   "file": "docs/reviews/config-simplification-2026-12-22/05-ui-information-architecture.md",
+   "x": 2100,
+   "y": 3174,
+   "width": 380,
+   "height": 400
+  },
+  {
+   "id": "file-06",
+   "type": "file",
+   "file": "docs/reviews/config-simplification-2026-12-22/06-prior-plans-reconciliation.md",
+   "x": 2520,
+   "y": 3174,
+   "width": 380,
+   "height": 400
+  },
+  {
+   "id": "grp-reports",
+   "type": "group",
+   "label": "Evidence reports",
+   "x": -40,
+   "y": 3114,
+   "width": 2980,
+   "height": 500
+  }
+ ],
+ "edges": [
+  {
+   "id": "e0",
+   "fromNode": "q1",
+   "toNode": "v1",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e1",
+   "fromNode": "q1",
+   "toNode": "v2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e2",
+   "fromNode": "q1",
+   "toNode": "v3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e3",
+   "fromNode": "q1",
+   "toNode": "v5",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e4",
+   "fromNode": "q1",
+   "toNode": "e3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e5",
+   "fromNode": "q1",
+   "toNode": "e2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e6",
+   "fromNode": "q2",
+   "toNode": "v7",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e7",
+   "fromNode": "q2",
+   "toNode": "e1",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e8",
+   "fromNode": "q3",
+   "toNode": "v8",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e9",
+   "fromNode": "q3",
+   "toNode": "v3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e10",
+   "fromNode": "q3",
+   "toNode": "v4",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e11",
+   "fromNode": "q4",
+   "toNode": "t4",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e12",
+   "fromNode": "q4",
+   "toNode": "t6",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e13",
+   "fromNode": "v1",
+   "toNode": "t1",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e14",
+   "fromNode": "v4",
+   "toNode": "t1",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e15",
+   "fromNode": "v2",
+   "toNode": "t2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e16",
+   "fromNode": "v5",
+   "toNode": "t2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e17",
+   "fromNode": "e2",
+   "toNode": "t2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e18",
+   "fromNode": "e3",
+   "toNode": "t2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e19",
+   "fromNode": "v6",
+   "toNode": "t6",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e20",
+   "fromNode": "e1",
+   "toNode": "t3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e21",
+   "fromNode": "v7",
+   "toNode": "t3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e22",
+   "fromNode": "v8",
+   "toNode": "t5",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e23",
+   "fromNode": "v3",
+   "toNode": "t5",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e24",
+   "fromNode": "t1",
+   "toNode": "p1",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e25",
+   "fromNode": "t2",
+   "toNode": "p1",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e26",
+   "fromNode": "t3",
+   "toNode": "p2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e27",
+   "fromNode": "t4",
+   "toNode": "p3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e28",
+   "fromNode": "t5",
+   "toNode": "p1",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e29",
+   "fromNode": "t5",
+   "toNode": "p3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e30",
+   "fromNode": "t5",
+   "toNode": "p4",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e31",
+   "fromNode": "t6",
+   "toNode": "p3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e32",
+   "fromNode": "p1",
+   "toNode": "s1",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e33",
+   "fromNode": "p2",
+   "toNode": "s2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e34",
+   "fromNode": "p3",
+   "toNode": "s3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e35",
+   "fromNode": "p4",
+   "toNode": "s4",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e36",
+   "fromNode": "v1",
+   "toNode": "s0",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e37",
+   "fromNode": "v2",
+   "toNode": "s0",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e38",
+   "fromNode": "v3",
+   "toNode": "s0",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e39",
+   "fromNode": "v4",
+   "toNode": "s0",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e40",
+   "fromNode": "s0",
+   "toNode": "s1",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e41",
+   "fromNode": "s1",
+   "toNode": "s2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e42",
+   "fromNode": "s2",
+   "toNode": "s3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e43",
+   "fromNode": "s3",
+   "toNode": "s4",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e44",
+   "fromNode": "d1",
+   "toNode": "p3",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e45",
+   "fromNode": "d2",
+   "toNode": "p2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e46",
+   "fromNode": "d3",
+   "toNode": "p2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e47",
+   "fromNode": "d4",
+   "toNode": "p2",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e48",
+   "fromNode": "d5",
+   "toNode": "p2",
+   "fromSide": "right",
+   "toSide": "left"
+  }
+ ]
+}

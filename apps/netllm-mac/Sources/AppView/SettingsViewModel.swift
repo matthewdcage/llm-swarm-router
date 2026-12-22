@@ -1132,13 +1132,18 @@ final class SettingsViewModel {
     }
 
     func addRoutingPolicy() {
+        // Starts disabled: with no model prefix this matches every
+        // OpenAI-format request and keeps it on this machine (no LAN peers,
+        // no cloud), so a half-filled row must not route anything until the
+        // user turns it on. Same default as the web dashboard. Review
+        // 2026-12-22 V2.
         document.routing.policies.append(
             NetllmConfigDocument.RoutingPolicy(
-                name: "local-openai",
+                name: "new-policy",
                 api_format: "openai",
                 strategy: "local_first",
                 allow_cloud: false,
-                enabled: true
+                enabled: false
             )
         )
         bumpUI()

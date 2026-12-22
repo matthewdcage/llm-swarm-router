@@ -12,12 +12,14 @@ from netllm_core.models import (
     NetllmConfig,
     RoutingConfig,
     UiConfig,
+    config_file_base,
     default_config_path,
     default_log_dir,
     ensure_lan_mesh_defaults,
     is_lan_listen,
     load_config,
     save_config,
+    update_config_file,
 )
 
 __all__ = [
@@ -32,10 +34,12 @@ __all__ = [
     "NetllmConfig",
     "RoutingConfig",
     "UiConfig",
+    "config_file_base",
     "default_config_path",
     "default_log_dir",
     "ensure_lan_mesh_defaults",
     "is_lan_listen",
     "load_config",
     "save_config",
+    "update_config_file",
 ]

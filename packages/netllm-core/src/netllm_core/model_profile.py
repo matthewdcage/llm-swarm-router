@@ -40,7 +40,9 @@ __all__ = [
 
 # Method generation: bump when the benchmark procedure changes, so numbers
 # measured differently are never compared.
-BENCH_VERSION = 1
+# 2: per-run nonce at the start of the prompt (netllm_discovery.bench), so
+#    prefix caching no longer serves runs 2..n and inflates prefill rates.
+BENCH_VERSION = 2
 PROFILES_FILE = "profiles.json"
 PROFILES_WIRE_VERSION = 1
 SHORT_PROMPT_TOKENS = 256

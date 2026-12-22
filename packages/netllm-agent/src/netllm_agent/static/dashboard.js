@@ -1971,7 +1971,19 @@ function buildConfigSectionPatch(sectionKey, draftRoot) {
     return buildCloudPatch(draft, schema);
   }
   if (sectionKey === "swarm") {
-    return buildSchemaSectionPatch("swarm", schema, draft, SWARM_WRITE_ONLY_PENDING_KEYS);
+    const swarmPatch = buildSchemaSectionPatch(
+      "swarm",
+      schema,
+      draft,
+      SWARM_WRITE_ONLY_PENDING_KEYS
+    );
+    // "Remove token" (Network → Security). The write-only builder above can
+    // only set a token, never send an empty one; "" is the agent's explicit
+    // "remove" (netllm_core.config_merge). A token typed afterwards wins.
+    if (draft._clear_cluster_token && !draft._cluster_token) {
+      swarmPatch.cluster_token = "";
+    }
+    return swarmPatch;
   }
   return buildSchemaSectionPatch(sectionKey, schema, draft);
 }
@@ -2016,7 +2028,11 @@ function buildConfigPatch(changedSections) {
  * plus the two named below), so scrub by that convention over the whole draft
  * rather than per-section — a new write-only field then needs no change here.
  */
-const DRAFT_SECRET_KEYS = new Set(["_cluster_token", "_serverCredentials"]);
+const DRAFT_SECRET_KEYS = new Set([
+  "_cluster_token",
+  "_clear_cluster_token",
+  "_serverCredentials",
+]);
 
 function clearPendingSecrets(node, depth = 0) {
   if (!node || typeof node !== "object" || depth > 8) return;
