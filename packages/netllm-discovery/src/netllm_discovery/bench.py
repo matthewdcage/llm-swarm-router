@@ -2,7 +2,11 @@
 
 Talks straight to the engine's OpenAI-compatible ``/v1/chat/completions``
 with ``stream=True`` — never through the routing pool, so a benchmark can
-never land on a peer. Deterministic filler prompt, ``temperature=0``.
+never land on a peer. Deterministic filler prompt behind a per-run nonce,
+``temperature=0``. The nonce goes *first*: prefix caching matches from the
+start of the prompt, and without it every run after the first was served
+from the engine's prefix cache, which reported prefill rates of 100k+ tok/s
+(review 2026-12-22, metrics Phase 0; ``BENCH_VERSION`` 2).
 Engine-reported ``usage`` gives token counts when present; otherwise
 content-bearing chunks are counted (≈ one token each).
 
@@ -14,6 +18,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from typing import Any
 
 import httpx
@@ -65,14 +70,17 @@ async def run_stream_bench(
     max_tokens: int,
     api_key: str = "",
     timeout_s: float = 300.0,
+    nonce: str | None = None,
 ) -> BenchRun:
     url = base_url.rstrip("/") + "/chat/completions"
+    run_id = nonce if nonce is not None else uuid.uuid4().hex
     body = {
         "model": model,
         "messages": [
             {
                 "role": "user",
-                "content": filler_prompt(prompt_tokens)
+                "content": f"Run {run_id}.\n\n"
+                + filler_prompt(prompt_tokens)
                 + "\n\nContinue the story in plain prose.",
             }
         ],

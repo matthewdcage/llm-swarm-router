@@ -74,16 +74,27 @@ ROUTER_WINDOWS_KEYS = {
     "by_backend",
     "by_model",
     "by_policy",
+    "by_route",
     "by_source",
     "truncated",
 }
 
-ROUTER_WINDOWS_TRUNCATED_KEYS = {"by_backend", "by_model", "by_policy", "by_source"}
+ROUTER_WINDOWS_TRUNCATED_KEYS = {
+    "by_backend",
+    "by_model",
+    "by_policy",
+    "by_route",
+    "by_source",
+}
 
 ROUTER_SOURCE_KEYS = {"requests", "surfaces", "top_models", "last_seen_at"}
 
+# by_route is a list of traffic rows tagged with what identifies them.
+ROUTER_ROUTE_ID_KEYS = {"backend_id", "model", "scenario"}
+
 ROUTER_TRAFFIC_ROW_KEYS = {
     "requests",
+    "errors",
     "prompt_tokens",
     "completion_tokens",
     "avg_prefill_tps",
@@ -161,6 +172,7 @@ ALL_DOCUMENTED_KEYS = (
     | ROUTER_KEYS
     | ROUTER_WINDOWS_KEYS
     | ROUTER_SOURCE_KEYS
+    | ROUTER_ROUTE_ID_KEYS
     | ROUTER_LATENCY_KEYS
     | ROUTER_LIVE_KEYS
     | ROUTER_SCOPE_KEYS
@@ -219,6 +231,8 @@ def test_router_windows_block_key_set_is_exactly_documented(client: TestClient) 
         source_id="cursor",
         policy_key="0:local-openai",
         surface="openai",
+        served_model="gemma-4-27b-q4",
+        scenario="think",
     )
     windows = client.get("/netllm/v1/telemetry?watch=0").json()["router"]["windows"]
     assert set(windows) == ROUTER_WINDOWS_KEYS
@@ -234,6 +248,11 @@ def test_router_windows_block_key_set_is_exactly_documented(client: TestClient) 
             assert set(row["completion_tokens"]) == span_keys
             assert set(row["avg_prefill_tps"]) == span_keys
             assert set(row["avg_generation_tps"]) == span_keys
+            assert set(row["errors"]) == span_keys
+    assert windows["by_route"], "by_route should carry the recorded request"
+    for row in windows["by_route"]:
+        assert set(row) == ROUTER_TRAFFIC_ROW_KEYS | ROUTER_ROUTE_ID_KEYS
+        assert set(row["errors"]) == span_keys
     for dimension in ("by_policy",):
         assert windows[dimension], f"{dimension} should carry the recorded request"
         for row in windows[dimension].values():

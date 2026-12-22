@@ -100,17 +100,19 @@ start; these are not.
 | `by_backend` | object | backend id → traffic row (table below) |
 | `by_model` | object | requested model → traffic row (table below) |
 | `by_policy` | object | `"<index>:<name>"` of the matched routing policy → `{"<span>": count}`; `{}` means no policy ever matched |
+| `by_route` | array | one traffic row per `(backend, served model, scenario)`, each also carrying `backend_id`, `model` and `scenario` — table below |
 | `by_source` | object | source id → `{requests, surfaces, top_models, last_seen_at}` |
 | `truncated` | object | per dimension, requests folded into `__other__` because the key cap was hit |
 
 Clients read the span keys present under a dimension; they never assume
 `spans_s` and never sum buckets themselves (same rule as `total_tokens`).
 
-**Traffic row** (`by_backend` / `by_model` values) — each key maps to:
+**Traffic row** (`by_backend` / `by_model` values, `by_route` items) — each key maps to:
 
 | Key | Type | Notes |
 |-----|------|-------|
-| `requests` | object | span → request count |
+| `requests` | object | span → completed request count |
+| `errors` | object | span → failed attempt count, apart from `requests`; error rate is `errors / (requests + errors)`. A request that fails over counts one error per failed attempt |
 | `prompt_tokens` | object | span → prompt token total |
 | `completion_tokens` | object | span → completion token total |
 | `avg_prefill_tps` | object | span → float \| null; measured streaming prefill only |
@@ -118,6 +120,14 @@ Clients read the span keys present under a dimension; they never assume
 
 `avg_*_tps` values are `null` until a streaming request with measured
 durations contributes to that span — same rule as `router.session.avg_prefill_tps`.
+
+Each `by_route` item adds `backend_id`, `model` — the id the backend was
+actually asked for after alias and pool resolution (the *served* model, where
+`by_model` keys on the name the client requested) — and `scenario`, the
+request's classified task (`default`, `think`, `long_context`, `background`,
+`web_search`). It is the raw material for a per-model, per-engine
+leaderboard; the engine is the backend's `provider` in `/netllm/v1/status`.
+The overflow row has `backend_id` `__other__` and empty `model` / `scenario`.
 
 Each `by_source` row: `requests` (`{"<span>": count}`), `surfaces`
 (API dialect → cumulative count), `top_models` (array of `{model, count}`,

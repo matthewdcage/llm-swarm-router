@@ -192,6 +192,21 @@ so they aren't re-proposed blindly.
 Merging pages without fixing the writer (V1) and adding a lint would only move
 the conflicts around (05 §6).
 
+## Phase 0 status (branch `fix/config-phase0`)
+
+| Item | Status |
+|---|---|
+| V1 web Save / peers-scan / cloud Verify / rescan reverting file edits | **Fixed.** Writers save the file plus the change (`models.update_config_file`); `serve --host` no longer leaks to disk or forces `needs_restart` |
+| V4 / F-149 adopted gateway strategy persisted | **Fixed** by the same change |
+| V2 "Add policy" local-only default | **Mitigated.** New rows start disabled (web and macOS), and saving a match-all local policy warns. Policy semantics (K2) unchanged: still an owner decision |
+| V3 cluster token can't be removed | **Fixed.** `""` removes it (macOS toggle off now works), the web Network page has "Remove token", and the save warns that the agent is now open LAN |
+| `agent_id` copied by `config export \| import` | **Fixed.** Identity is never taken from a patch |
+| Metrics: failures in the ledger | **Done.** `errors` per backend, model and route |
+| Metrics: served model and task class | **Done.** `router.windows.by_route` per (backend, served model, scenario) |
+| Metrics: unique bench prompt | **Done.** Per-run nonce; `BENCH_VERSION` 2 marks old profiles stale |
+| Metrics: `engine_version` and quantization in the fingerprint | **Deferred.** Needs a version probe per engine; nothing populates it today |
+| V5 `is_lan_listen` with a specific LAN IP | **Not started.** Changing it moves the LAN guards and defaults for existing binds; belongs with K4 (exposure control) |
+
 ## Decisions the owner needs to make
 
 1. **Settings surface.** Should `/ui/` become the single config surface, with

@@ -324,6 +324,7 @@ class _TrafficEntry:
 
     __slots__ = (
         "completion_tokens",
+        "errors",
         "gen_seconds",
         "gen_tokens",
         "prefill_seconds",
@@ -334,6 +335,10 @@ class _TrafficEntry:
 
     def __init__(self) -> None:
         self.requests = _SpanRing()
+        # Failed attempts, counted apart from `requests` (completions) so
+        # every existing reading of `requests` keeps its meaning. Error rate
+        # is errors / (requests + errors).
+        self.errors = _SpanRing()
         self.prompt_tokens = _SpanRing()
         self.completion_tokens = _SpanRing()
         self.prefill_tokens = _SpanRing()
@@ -395,6 +400,11 @@ class _TrafficDimension:
                 entry.gen_tokens.add(now, float(completion_tokens))
                 entry.gen_seconds.add(now, generation_s)
 
+    def record_error(self, *, key: str, now: float) -> None:
+        entry = self.entry_for(key)
+        if entry is not None:
+            entry.errors.add(now)
+
     @staticmethod
     def _span_int_map(ring: _SpanRing, now: float) -> dict[str, int]:
         return {
@@ -418,6 +428,7 @@ class _TrafficDimension:
         return {
             key: {
                 "requests": self._span_int_map(entry.requests, now),
+                "errors": self._span_int_map(entry.errors, now),
                 "prompt_tokens": self._span_int_map(entry.prompt_tokens, now),
                 "completion_tokens": self._span_int_map(entry.completion_tokens, now),
                 "avg_prefill_tps": self._span_tps_map(
@@ -429,6 +440,48 @@ class _TrafficDimension:
             }
             for key, entry in self.keys.items()
         }
+
+
+#: Separator for the composite ``by_route`` key. A unit separator cannot occur
+#: in a backend id, a model id or a scenario name, so the split is exact.
+_ROUTE_SEP = "\x1f"
+
+
+class _RouteDimension(_TrafficDimension):
+    """``(backend, served model, scenario)`` → traffic row.
+
+    The leaderboard's raw material (review 2026-12-22, metrics Phase 0):
+    ``by_model`` is keyed on the name the *client* asked for, so an alias or a
+    pool that substitutes a different model hides which model actually
+    answered, and nothing per model said what kind of request it was. Same
+    key cap and ``__other__`` folding as every other dimension.
+    """
+
+    __slots__ = ()
+
+    @staticmethod
+    def key(backend_id: str, served_model: str, scenario: str) -> str:
+        if not backend_id or not served_model:
+            return ""
+        return _ROUTE_SEP.join((backend_id, served_model, scenario or "default"))
+
+    def payload_rows(self, now: float) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for key, stats in self.payload(now).items():
+            parts = key.split(_ROUTE_SEP)
+            if len(parts) == 3:
+                backend_id, model, scenario = parts
+            else:  # the __other__ overflow row
+                backend_id, model, scenario = key, "", ""
+            rows.append(
+                {
+                    "backend_id": backend_id,
+                    "model": model,
+                    "scenario": scenario,
+                    **stats,
+                }
+            )
+        return rows
 
 
 class _SourceEntry:
@@ -546,9 +599,11 @@ def _round_or_none(value: float | None, digits: int = 1) -> float | None:
 class RequestLedger:
     """Windowed, dimensioned request counters plus latency histograms.
 
-    Written from exactly one place — ``AttemptRecorder.success`` — so every
-    dimension counts the same population and "share of traffic" is a real
-    ratio rather than two counters that happen to be near each other.
+    Completions are written from exactly one place —
+    ``AttemptRecorder.success`` — so every dimension counts the same
+    population and "share of traffic" is a real ratio rather than two
+    counters that happen to be near each other. Failed attempts come only from
+    ``AttemptRecorder.failure`` and only into the ``errors`` rings.
     """
 
     __slots__ = (
@@ -556,6 +611,7 @@ class RequestLedger:
         "_by_backend",
         "_by_model",
         "_by_policy",
+        "_by_route",
         "_by_source",
         "_gen_seconds",
         "_gen_tokens",
@@ -573,6 +629,7 @@ class RequestLedger:
         self._by_backend = _TrafficDimension()
         self._by_model = _TrafficDimension()
         self._by_policy = _Dimension()
+        self._by_route = _RouteDimension()
         self._by_source: dict[str, _SourceEntry] = {}
         self._source_truncated = 0
         self._requests = _SpanRing(_LIVE_PLAN, _LIVE_SLOTS)
@@ -594,6 +651,8 @@ class RequestLedger:
         source_id: str = "",
         policy_key: str = "",
         surface: str = "",
+        served_model: str = "",
+        scenario: str = "",
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         latency_s: float = 0.0,
@@ -643,12 +702,43 @@ class RequestLedger:
                 latency_s=latency_s,
                 ttft_s=ttft_s,
             )
+        route = _RouteDimension.key(backend_id, served_model or model, scenario)
+        if route:
+            self._by_route.record(
+                key=route,
+                now=now,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                latency_s=latency_s,
+                ttft_s=ttft_s,
+            )
         if policy_key:
             ring = self._by_policy.ring_for(policy_key)
             if ring is not None:
                 ring.add(now)
         if source_id:
             self._record_source(now, source_id, surface, model)
+
+    def record_error(
+        self,
+        *,
+        backend_id: str = "",
+        model: str = "",
+        served_model: str = "",
+        scenario: str = "",
+        now: float | None = None,
+    ) -> None:
+        """One failed attempt. Lands only in the per-backend, per-model and
+        per-route ``errors`` rings, never in ``requests`` or the totals, so
+        every existing count still means "completed requests"."""
+        now = time.time() if now is None else now
+        if backend_id:
+            self._by_backend.record_error(key=backend_id, now=now)
+        if model:
+            self._by_model.record_error(key=model, now=now)
+        route = _RouteDimension.key(backend_id, served_model or model, scenario)
+        if route:
+            self._by_route.record_error(key=route, now=now)
 
     def _backend_histogram(self, backend_id: str) -> _LatencyHistogram | None:
         histogram = self._backend_latency.get(backend_id)
@@ -696,6 +786,7 @@ class RequestLedger:
             "by_backend": self._by_backend.payload(now),
             "by_model": self._by_model.payload(now),
             "by_policy": self._by_policy.payload(now),
+            "by_route": self._by_route.payload_rows(now),
             "by_source": {
                 key: self._source_payload(entry, now)
                 for key, entry in self._by_source.items()
@@ -704,6 +795,7 @@ class RequestLedger:
                 "by_backend": self._by_backend.truncated,
                 "by_model": self._by_model.truncated,
                 "by_policy": self._by_policy.truncated,
+                "by_route": self._by_route.truncated,
                 "by_source": self._source_truncated,
             },
         }
@@ -895,6 +987,8 @@ class TelemetryService:
         source_id: str = "",
         policy_key: str = "",
         surface: str = "",
+        served_model: str = "",
+        scenario: str = "",
     ) -> None:
         """One completed request: cumulative counters plus the windowed ledger.
 
@@ -922,10 +1016,29 @@ class TelemetryService:
             source_id=source_id,
             policy_key=policy_key,
             surface=surface,
+            served_model=served_model,
+            scenario=scenario,
             prompt_tokens=max(0, prompt_tokens),
             completion_tokens=max(0, completion_tokens),
             latency_s=latency_s,
             ttft_s=ttft_s,
+        )
+
+    def record_failure(
+        self,
+        *,
+        backend_id: str = "",
+        model: str = "",
+        served_model: str = "",
+        scenario: str = "",
+    ) -> None:
+        """One failed attempt: windowed ``errors`` only (see
+        ``RequestLedger.record_error``). Not persisted, like the ledger."""
+        self._ledger.record_error(
+            backend_id=backend_id,
+            model=model,
+            served_model=served_model,
+            scenario=scenario,
         )
 
     def record_request(self) -> None:

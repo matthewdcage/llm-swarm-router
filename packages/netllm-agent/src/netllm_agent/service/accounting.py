@@ -181,6 +181,13 @@ def _sse_carries_content(chunk: str) -> bool:
     return False
 
 
+def _plan_scenario(plan: Any) -> str:
+    """The plan's classified scenario, or "" when there is no plan (or a
+    stand-in without one): a ledger dimension must never fail a request."""
+    scenario = getattr(plan, "scenario", None) if plan is not None else None
+    return str(scenario) if scenario else ""
+
+
 class AttemptRecorder:
     """The one place per-attempt success and failure accounting lands.
 
@@ -277,6 +284,7 @@ class AttemptRecorder:
         # avg_prefill_tps report null instead of a rescaled constant.
         ttft_s = self._ttft_s
         plan = self._plan
+        served = self._served_model(backend, model)
         service.telemetry.record_usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -293,6 +301,8 @@ class AttemptRecorder:
             source_id=plan.source.id if plan is not None else "",
             policy_key=plan.policy_key if plan is not None else "",
             surface=plan.api_format if plan is not None else "",
+            served_model=served,
+            scenario=_plan_scenario(plan),
         )
         service._request_count += 1
         service._mark_shard_success(shard)
@@ -319,9 +329,7 @@ class AttemptRecorder:
             exact = plan.exact_model_only if plan is not None else False
             estimate = plan.estimate if plan is not None else None
             usage = self._usage
-            served = pool.resolver.upstream_model(
-                model, backend, exact_model_only=exact
-            )
+            served = self._served_model(backend, model)
             if estimate is not None:
                 pool.note_prompt_served(
                     backend, model, estimate.prompt_tokens, exact_model_only=exact
@@ -385,6 +393,23 @@ class AttemptRecorder:
             shard=shard,
         )
 
+    def _served_model(self, backend: Backend, model: str) -> str:
+        """The id the backend was asked for, after alias/pool resolution.
+
+        What the engine (and the leaderboard) calls the model, as opposed to
+        ``model``, the caller's requested name. Falls back to ``model`` on any
+        resolver surprise: accounting must never fail a request.
+        """
+        exact = bool(getattr(self._plan, "exact_model_only", False))
+        try:
+            served = self._service.pool.resolver.upstream_model(
+                model, backend, exact_model_only=exact
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("served-model lookup failed for %s: %s", backend.id, exc)
+            return model
+        return served or model
+
     def failure(self, *, backend: Backend, model: str, exc: Exception) -> None:
         """Failure accounting for one attempt, at most once per exception.
 
@@ -417,6 +442,16 @@ class AttemptRecorder:
         REQUESTS_TOTAL.labels(
             backend=backend.base_url, model=model, status="error"
         ).inc()
+        # Into the windowed ledger as well, which the dashboard and
+        # /netllm/v1/telemetry read: until now a failure reached only the
+        # Prometheus counter, so no per-model error rate was visible anywhere
+        # but /metrics (review 2026-12-22, metrics Phase 0).
+        self._service.telemetry.record_failure(
+            backend_id=backend.id,
+            model=model,
+            served_model=self._served_model(backend, model),
+            scenario=_plan_scenario(plan),
+        )
 
     def already_recorded(self, exc: Exception) -> bool:
         return any(recorded is exc for recorded in self._recorded_failures)
