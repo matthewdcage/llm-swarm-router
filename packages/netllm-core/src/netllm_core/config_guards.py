@@ -158,6 +158,75 @@ def enforce_cloud_provider_verification(
         )
 
 
+def warn_match_all_local_policies(
+    cfg: NetllmConfig,
+    previous: NetllmConfig | None,
+    warnings: list[str] | None,
+) -> None:
+    """Say so when a new or changed policy pins *all* traffic to this machine.
+
+    A policy with no model prefix and no source matches every request of its
+    format (every format if `api_format` is unset). Without `allow_cloud` it
+    resolves `local_only`, which skips LAN peers as well as cloud
+    (`routing_policy.resolve_routing`, `pool.py` local_only filter). One
+    "Add policy" click used to create exactly that. Warn-only: such a policy
+    can be deliberate, so it is saved, and a policy unchanged since
+    `previous` is not reported again on every save. Review 2026-12-22 V2.
+    """
+    if warnings is None:
+        return
+    before = (
+        {p.model_dump_json() for p in previous.routing.policies}
+        if previous is not None
+        else set()
+    )
+    for policy in cfg.routing.policies:
+        if not policy.enabled or policy.allow_cloud:
+            continue
+        if policy.model_prefix or policy.source:
+            continue
+        if policy.model_dump_json() in before:
+            continue
+        scope = (
+            f"every {policy.api_format} request"
+            if policy.api_format
+            else "every request"
+        )
+        label = policy.name or "(unnamed)"
+        warnings.append(
+            f"Routing policy {label!r} matches {scope} and, without allow_cloud, "
+            "keeps it on this machine: LAN peers and cloud are skipped for it. "
+            "Add a model prefix or source to narrow it, or tick allow_cloud, "
+            "if that is not what you meant."
+        )
+
+
+def warn_cluster_token_removed(
+    cfg: NetllmConfig,
+    previous: NetllmConfig | None,
+    warnings: list[str] | None,
+) -> None:
+    """Spell out what removing the cluster token does.
+
+    With no token the inference gate is open whatever
+    `require_token_for_inference` says (`routes/gates.py`), and peers still
+    holding the old token keep sending it to an agent that no longer checks
+    it. Removing it is allowed; it should not be silent.
+    """
+    if warnings is None or previous is None:
+        return
+    if not (previous.swarm.cluster_token or "").strip():
+        return
+    if (cfg.swarm.cluster_token or "").strip():
+        return
+    warnings.append(
+        "Cluster token removed: this agent now accepts swarm and inference "
+        "traffic from any machine that can reach it (open LAN), even with "
+        "require_token_for_inference on. Remove the token on the other "
+        "machines too, or they will drop this one as a peer."
+    )
+
+
 def apply_config_guards(
     cfg: NetllmConfig,
     *,
@@ -191,4 +260,8 @@ def apply_config_guards(
     validate_elevated_sources(cfg)
     if patch is None or "cloud" in patch:
         enforce_cloud_provider_verification(cfg, previous, warnings)
+    if patch is None or "routing" in patch:
+        warn_match_all_local_policies(cfg, previous, warnings)
+    if patch is None or "swarm" in patch:
+        warn_cluster_token_removed(cfg, previous, warnings)
     return rejected

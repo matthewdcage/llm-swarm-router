@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -1086,3 +1087,40 @@ def save_config(config: NetllmConfig, path: Path | None = None) -> Path:
     if os.name == "posix":
         os.chmod(cfg_path, 0o600)
     return cfg_path
+
+
+def config_file_base(path: Path, live: NetllmConfig) -> NetllmConfig:
+    """The config a running agent's write goes on top of: the file, not `live`.
+
+    A running agent's copy is the wrong base for a write in two ways. It can
+    be older than the file: macOS Settings and the CLI write the file and
+    leave the agent to pick it up on restart, so writing `live` back drops
+    their edits. And it carries values that exist only for this process
+    (`serve --host/--port`, a strategy adopted from the gateway under
+    `routing.follow_gateway`), which must never reach the file.
+
+    The one thing taken from `live` is this process's identity: a file with
+    no `agent_id` would otherwise load with a fresh random one, and saving
+    that would rename the running agent behind its own back. With no file at
+    all, `live` is all there is.
+    """
+    if not path.is_file():
+        return live.model_copy(deep=True)
+    base = load_config(path)
+    base.agent.agent_id = live.agent.agent_id
+    return base
+
+
+def update_config_file(
+    path: Path,
+    live: NetllmConfig,
+    mutate: Callable[[NetllmConfig], None],
+) -> Path:
+    """Apply `mutate` to the config file (see `config_file_base`) and save it.
+
+    For writers inside a running agent. Make the same change on `live`
+    separately to hot-apply it; never `save_config(live)`.
+    """
+    base = config_file_base(path, live)
+    mutate(base)
+    return save_config(base, path)

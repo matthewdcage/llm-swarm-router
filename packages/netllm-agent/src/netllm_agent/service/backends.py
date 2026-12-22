@@ -219,7 +219,7 @@ class BackendsMixin:
         persist_provider_urls: bool,
         config_path: Path | None,
     ) -> list[Backend]:
-        from netllm_core.models import save_config
+        from netllm_core.models import update_config_file
         from netllm_discovery.local import merge_discovered_provider_urls
 
         results = await scan_local_providers(self.config)
@@ -227,7 +227,14 @@ class BackendsMixin:
             before = dict(self.config.discovery.provider_urls)
             merge_discovered_provider_urls(self.config, results)
             if self.config.discovery.provider_urls != before:
-                save_config(self.config, config_path)
+                # The file, not self.config: a rescan must not revert edits
+                # macOS Settings or the CLI saved since this agent started,
+                # nor persist runtime-only values (config_file_base).
+                update_config_file(
+                    config_path,
+                    self.config,
+                    lambda target: merge_discovered_provider_urls(target, results),
+                )
         local = scan_results_to_backends(
             results,
             agent_id=self.config.agent.agent_id,

@@ -612,14 +612,18 @@ function renderSchemaField(a, b, c, d) {
 // for a sensible "Add row" default instead of an empty one) to the actual JS
 // factory function.
 const SCHEMA_ITEM_FACTORIES = {
+  // Starts disabled: with an empty prefix this matches every OpenAI-format
+  // request and keeps it on this machine (no LAN peers, no cloud), so a
+  // half-filled "Add policy" row must not route anything until the user
+  // turns it on. Review 2026-12-22 V2.
   local_openai_policy: () => ({
-    name: "local-openai",
+    name: "new-policy",
     model_prefix: "",
     api_format: "openai",
     strategy: null,
     prefer_provider: null,
     allow_cloud: false,
-    enabled: true,
+    enabled: false,
   }),
 };
 

@@ -1277,6 +1277,12 @@ def test_config_import_export_round_trips_every_field() -> None:
     gate exists to refuse. So the provider arrives with every field intact
     and the switch off, and `test_cloud_verification.py` covers the arrival
     warning that says so.
+
+    The second deliberately non-portable pair is the server-owned identity,
+    `agent.agent_id` and `agent.hostname` (read_only in the schema). Two
+    machines sharing an agent_id drop each other's heartbeats as their own,
+    so an import keeps the receiving machine's identity (review 2026-12-22;
+    `test_config_merge_identity_and_token.py`).
     """
     import json
     import tempfile
@@ -1308,7 +1314,8 @@ def test_config_import_export_round_trips_every_field() -> None:
         source = Path(tmp) / "config.toml"
         target = Path(tmp) / "target.toml"
         save_config(cfg, source)
-        save_config(NetllmConfig(), target)
+        receiving = NetllmConfig()
+        save_config(receiving, target)
 
         exported = runner.invoke(app, ["config", "export", "--config", str(source)])
         assert exported.exit_code == 0, exported.output
@@ -1333,6 +1340,12 @@ def test_config_import_export_round_trips_every_field() -> None:
     # away rather than excluded wholesale, so a second non-portable field
     # could not hide behind this one.
     cfg.cloud.providers["openai"].enabled = False
+    assert round_tripped.agent.agent_id == receiving.agent.agent_id, (
+        "config import copied another machine's agent_id"
+    )
+    assert round_tripped.agent.hostname == receiving.agent.hostname
+    cfg.agent.agent_id = receiving.agent.agent_id
+    cfg.agent.hostname = receiving.agent.hostname
 
     before = cfg.model_dump(mode="json")
     after = round_tripped.model_dump(mode="json")
