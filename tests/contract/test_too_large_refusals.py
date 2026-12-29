@@ -11,7 +11,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
+from unittest.mock import patch
 
+import httpx
 import pytest
 from drivers import contract_environment
 from farm import http, ok
@@ -92,9 +94,28 @@ def test_one_refusal_then_the_other_machine(path: str, refusal: dict) -> None:
 
 
 @pytest.mark.parametrize("path", ["chat_ns", "chat_s"])
-def test_other_failures_still_try_the_second_address(path: str) -> None:
-    with _mesh([http(500)], [ok()]) as env:
-        assert _ask(env, path, 4000) == (200, ["a-lan", "a-vpn", "b-lan"])
+@pytest.mark.parametrize("status", [400, 404, 500, 503])
+def test_http_failures_try_the_other_machine(path: str, status: int) -> None:
+    with _mesh([http(status)], [ok()]) as env:
+        assert _ask(env, path, 4000) == (200, ["a-lan", "b-lan"])
+
+
+@pytest.mark.parametrize("path", ["chat_ns", "chat_s"])
+@pytest.mark.parametrize(
+    ("failure", "next_address"),
+    [
+        (httpx.ConnectError, "a-vpn"),
+        (httpx.ConnectTimeout, "a-vpn"),
+        (httpx.ReadTimeout, "b-lan"),
+    ],
+)
+def test_only_connect_failures_try_the_second_address(
+    path: str, failure: type[httpx.TransportError], next_address: str
+) -> None:
+    with _mesh([ok()], [ok()]) as env:
+        lan = next(b for b in env.farm.backends if b.name == "a-lan")
+        with patch.object(lan, "next_behavior", side_effect=failure("timed out")):
+            assert _ask(env, path, 4000) == (200, ["a-lan", next_address])
 
 
 @pytest.mark.parametrize("refusal", REFUSALS)
