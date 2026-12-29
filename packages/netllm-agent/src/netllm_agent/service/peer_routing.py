@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from netllm_core.health import agent_root_from_base_url
+from netllm_core.health import agent_root_from_base_url, is_connect_failure
 from netllm_core.models import Backend
-from netllm_core.pool import is_too_large_error
 
 
 def next_peer_v1_base_url(
@@ -12,12 +11,12 @@ def next_peer_v1_base_url(
 ) -> str | None:
     """Next agent /v1 base URL after a recoverable failure on ``failed_v1_base``.
 
-    None when ``exc`` says the prompt is too large: every address leads to
-    the same machine, which would refuse it again.
+    Only retry connection failures. A response or read timeout means the
+    same peer may already have handled the request on its first address.
     """
     if not backend.id.startswith("peer:"):
         return None
-    if exc is not None and is_too_large_error(str(exc)):
+    if exc is not None and not is_connect_failure(exc):
         return None
     candidates = backend.peer_listen_candidates
     if not candidates:
